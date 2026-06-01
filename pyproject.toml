@@ -9,6 +9,7 @@ dependencies = [
     "pyyaml",
     "tqdm",
     "matplotlib",
+    "imageio",
 ]
 
 [tool.ruff]

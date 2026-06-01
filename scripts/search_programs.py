@@ -17,13 +17,14 @@ from plastic_kinder.envs.kinder_env import KinderEnv
 from plastic_kinder.evaluation.search_cache import (
     cache_key,
     cache_path,
-    evaluation_result_from_dict,
-    evaluation_result_to_dict,
+    evaluation_result_from_episodes,
+    get_cached_episode_result,
     load_cache,
     make_cache,
     save_cache,
+    set_cached_episode_result,
 )
-from plastic_kinder.evaluation.rollout import evaluate_policy
+from plastic_kinder.evaluation.rollout import run_episode
 from plastic_kinder.policies.program_policy import ProgramPolicy
 
 
@@ -72,7 +73,6 @@ def main() -> None:
     cache_settings = {
         "env_id": cfg["env_id"],
         "eval": {
-            "num_episodes": int(cfg["eval"]["num_episodes"]),
             "max_steps": int(cfg["eval"]["max_steps"]),
             "seed": int(cfg["eval"]["seed"]),
         },
@@ -94,23 +94,43 @@ def main() -> None:
         print(f"Cache: {active_cache_path} ({cached_count} cached results)")
 
     scored = []
+    episode_seeds = tuple(
+        int(cfg["eval"]["seed"]) + i for i in range(int(cfg["eval"]["num_episodes"]))
+    )
     for program in tqdm(programs):
-        if active_cache is not None and program.name in active_cache["results"]:
-            result = evaluation_result_from_dict(active_cache["results"][program.name])
-        else:
-            policy = ProgramPolicy(program, steps_per_primitive=steps_per_primitive)
-            result = evaluate_policy(
-                env=env,
-                policy=policy,
-                num_episodes=int(cfg["eval"]["num_episodes"]),
-                max_steps=int(cfg["eval"]["max_steps"]),
-                seed=int(cfg["eval"]["seed"]),
-            )
-            if active_cache is not None and active_cache_path is not None:
-                active_cache["results"][program.name] = evaluation_result_to_dict(
-                    result
+        episodes = []
+        policy = None
+        for episode_seed in episode_seeds:
+            episode = None
+            if active_cache is not None:
+                episode = get_cached_episode_result(
+                    active_cache,
+                    program.name,
+                    episode_seed,
                 )
-                save_cache(active_cache_path, active_cache)
+            if episode is None:
+                if policy is None:
+                    policy = ProgramPolicy(
+                        program,
+                        steps_per_primitive=steps_per_primitive,
+                    )
+                episode = run_episode(
+                    env=env,
+                    policy=policy,
+                    seed=episode_seed,
+                    max_steps=int(cfg["eval"]["max_steps"]),
+                )
+                if active_cache is not None and active_cache_path is not None:
+                    set_cached_episode_result(
+                        active_cache,
+                        program.name,
+                        episode_seed,
+                        episode,
+                    )
+                    save_cache(active_cache_path, active_cache)
+            episodes.append(episode)
+
+        result = evaluation_result_from_episodes(tuple(episodes))
         scored.append((program, result))
 
     scored.sort(key=lambda x: (x[1].success_rate, x[1].mean_reward), reverse=True)

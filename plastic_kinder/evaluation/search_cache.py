@@ -4,12 +4,13 @@ import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
+from statistics import mean
 from typing import Any
 
 from plastic_kinder.evaluation.metrics import EpisodeResult, EvaluationResult
 
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 
 def cache_key(settings: dict[str, Any]) -> str:
@@ -57,20 +58,44 @@ def save_cache(path: Path, cache: dict[str, Any]) -> None:
     tmp_path.replace(path)
 
 
-def evaluation_result_to_dict(result: EvaluationResult) -> dict[str, Any]:
-    return {
-        "mean_reward": result.mean_reward,
-        "success_rate": result.success_rate,
-        "mean_length": result.mean_length,
-        "episodes": [asdict(episode) for episode in result.episodes],
-    }
+def episode_result_to_dict(result: EpisodeResult) -> dict[str, Any]:
+    return asdict(result)
 
 
-def evaluation_result_from_dict(data: dict[str, Any]) -> EvaluationResult:
-    episodes = tuple(EpisodeResult(**episode) for episode in data["episodes"])
+def episode_result_from_dict(data: dict[str, Any]) -> EpisodeResult:
+    return EpisodeResult(**data)
+
+
+def get_cached_episode_result(
+    cache: dict[str, Any],
+    program_name: str,
+    seed: int,
+) -> EpisodeResult | None:
+    program_cache = cache["results"].get(program_name, {})
+    episode_data = program_cache.get("episodes", {}).get(str(seed))
+    if episode_data is None:
+        return None
+    return episode_result_from_dict(episode_data)
+
+
+def set_cached_episode_result(
+    cache: dict[str, Any],
+    program_name: str,
+    seed: int,
+    result: EpisodeResult,
+) -> None:
+    program_cache = cache["results"].setdefault(program_name, {"episodes": {}})
+    program_cache.setdefault("episodes", {})[str(seed)] = episode_result_to_dict(result)
+
+
+def evaluation_result_from_episodes(
+    episodes: tuple[EpisodeResult, ...],
+) -> EvaluationResult:
+    if not episodes:
+        raise ValueError("Cannot summarize zero episodes.")
     return EvaluationResult(
-        mean_reward=float(data["mean_reward"]),
-        success_rate=float(data["success_rate"]),
-        mean_length=float(data["mean_length"]),
+        mean_reward=mean(ep.total_reward for ep in episodes),
+        success_rate=mean(float(ep.success) for ep in episodes),
+        mean_length=mean(ep.length for ep in episodes),
         episodes=episodes,
     )

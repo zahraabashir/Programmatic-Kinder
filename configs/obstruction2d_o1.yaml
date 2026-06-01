@@ -6,4 +6,4 @@ eval:
   seed: 0
 
 search:
-  max_program_length: 2
+  max_program_length: 3
