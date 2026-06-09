@@ -60,11 +60,7 @@ class KinderEnv:
         return self.env.observation_space.devectorize(obs)
 
     def zero_action(self) -> np.ndarray:
-        """Return a neutral action if the action space is Box-like.
-
-        This is a safe placeholder for the first DSL implementation.
-        Later, we will replace this with meaningful KinDER skill parameters.
-        """
+        """Return a neutral action for Box-like action spaces."""
         if not hasattr(self.action_space, "shape"):
             raise TypeError(f"Unsupported action space: {self.action_space}")
         return np.zeros(self.action_space.shape, dtype=self.action_space.dtype)
