@@ -104,7 +104,13 @@ def main() -> None:
     parser.add_argument(
         "--policy",
         type=Path,
-        help="PPO .zip file required by --program neural-move.",
+        help="Policy .zip file required by --program neural-move.",
+    )
+    parser.add_argument(
+        "--policy-algorithm",
+        choices=["ppo", "sac"],
+        default="ppo",
+        help="Algorithm used to train --policy.",
     )
     args = parser.parse_args()
 
@@ -119,7 +125,11 @@ def main() -> None:
             load_move_to_target_controller,
         )
 
-        controller = load_move_to_target_controller(args.policy, cfg)
+        controller = load_move_to_target_controller(
+            args.policy,
+            cfg,
+            algorithm=args.policy_algorithm,
+        )
         program = make_obstruction2d_neural_move_program(cfg, controller)
     else:
         program = make_obstruction2d_scripted_program(cfg)

@@ -14,7 +14,7 @@ from plastic_kinder.utils.config import load_yaml
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Train the neural MoveToTargetContact DSL leaf with PPO."
+        description="Train the neural MoveToTargetContact DSL leaf."
     )
     parser.add_argument(
         "--config",
@@ -26,17 +26,14 @@ def main() -> None:
         type=int,
         default=None,
     )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("outputs/policies/move_to_target_ppo"),
-    )
+    parser.add_argument("--algorithm", choices=["ppo", "sac"], default="ppo")
+    parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args()
 
     try:
-        from stable_baselines3 import PPO
+        from stable_baselines3 import PPO, SAC
         from stable_baselines3.common.monitor import Monitor
     except ImportError as exc:
         raise SystemExit(
@@ -55,6 +52,10 @@ def main() -> None:
         if args.total_timesteps is not None
         else int(train_cfg.get("total_timesteps", 100_000))
     )
+    algorithm_cfg = train_cfg.get(args.algorithm, {})
+    output = args.output or Path(
+        f"outputs/policies/move_to_target_{args.algorithm}"
+    )
 
     env = Monitor(
         MoveToTargetContactEnv(
@@ -64,27 +65,49 @@ def main() -> None:
         )
     )
     try:
-        model = PPO(
-            "MlpPolicy",
-            env,
-            learning_rate=float(train_cfg.get("learning_rate", 3e-4)),
-            n_steps=int(train_cfg.get("n_steps", 512)),
-            batch_size=int(train_cfg.get("batch_size", 64)),
-            gamma=float(train_cfg.get("gamma", 0.99)),
-            policy_kwargs={
+        common_kwargs = {
+            "learning_rate": float(train_cfg.get("learning_rate", 3e-4)),
+            "gamma": float(train_cfg.get("gamma", 0.99)),
+            "policy_kwargs": {
                 "net_arch": list(train_cfg.get("hidden_sizes", [64, 64]))
             },
-            verbose=1,
-            seed=args.seed,
-            device=args.device,
-        )
+            "verbose": 1,
+            "seed": args.seed,
+            "device": args.device,
+        }
+        if args.algorithm == "ppo":
+            model = PPO(
+                "MlpPolicy",
+                env,
+                n_steps=int(algorithm_cfg.get("n_steps", 512)),
+                batch_size=int(algorithm_cfg.get("batch_size", 64)),
+                **common_kwargs,
+            )
+        else:
+            model = SAC(
+                "MlpPolicy",
+                env,
+                buffer_size=int(algorithm_cfg.get("buffer_size", 200_000)),
+                learning_starts=int(
+                    algorithm_cfg.get("learning_starts", 1_000)
+                ),
+                batch_size=int(algorithm_cfg.get("batch_size", 256)),
+                tau=float(algorithm_cfg.get("tau", 0.005)),
+                train_freq=int(algorithm_cfg.get("train_freq", 1)),
+                gradient_steps=int(algorithm_cfg.get("gradient_steps", 1)),
+                ent_coef=algorithm_cfg.get("ent_coef", "auto"),
+                **common_kwargs,
+            )
         model.learn(total_timesteps=total_timesteps)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        model.save(str(args.output))
+        output.parent.mkdir(parents=True, exist_ok=True)
+        model.save(str(output))
     finally:
         env.close()
 
-    print(f"Saved PPO policy to {args.output.with_suffix('.zip')}")
+    print(
+        f"Saved {args.algorithm.upper()} policy to "
+        f"{output.with_suffix('.zip')}"
+    )
 
 
 if __name__ == "__main__":

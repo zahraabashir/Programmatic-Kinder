@@ -142,17 +142,27 @@ class MoveToTargetContactNeuralController:
 def load_move_to_target_controller(
     policy_path: str | Path,
     cfg: dict[str, Any],
+    algorithm: str = "ppo",
 ) -> MoveToTargetContactNeuralController:
     try:
-        from stable_baselines3 import PPO
+        from stable_baselines3 import PPO, SAC
     except ImportError as exc:
         raise RuntimeError(
             "RL dependencies are missing. Install them with "
             "`python -m pip install -e '.[rl]'`."
         ) from exc
 
+    algorithms = {
+        "ppo": PPO,
+        "sac": SAC,
+    }
+    try:
+        algorithm_class = algorithms[algorithm.lower()]
+    except KeyError as exc:
+        raise ValueError(f"Unknown RL algorithm: {algorithm}") from exc
+
     move_cfg = cfg.get("skills", {}).get("move_to_push_pose", {})
-    model = PPO.load(str(policy_path))
+    model = algorithm_class.load(str(policy_path))
     return MoveToTargetContactNeuralController(
         model=model,
         speed=move_cfg.get("speed", 0.04),
