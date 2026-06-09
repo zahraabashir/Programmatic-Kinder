@@ -1,4 +1,4 @@
-env_id: kinder/Obstruction2D-o1-v0
+env_id: kinder/Obstruction2D-o2-v0
 
 seeds:
   train_start: 0
@@ -7,6 +7,9 @@ seeds:
   val_count: 200
   test_start: 20000
   test_count: 500
+
+search:
+  max_program_length: 3
 
 predicates:
   target_goal_eps: 0.06
