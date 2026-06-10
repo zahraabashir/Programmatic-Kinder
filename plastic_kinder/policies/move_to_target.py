@@ -9,8 +9,15 @@ import numpy as np
 
 from plastic_kinder.dsl.actions import make_action
 from plastic_kinder.dsl.predicates import target_ready_to_push
-from plastic_kinder.dsl.programs import make_obstruction2d_scripted_program
+from plastic_kinder.dsl.programs import (
+    make_clear_obstruction_blocks,
+    obstruction_count_from_config,
+)
 from plastic_kinder.envs.kinder_env import KinderEnv
+from plastic_kinder.policies.obstacle_encoder import (
+    variable_obstacle_observation,
+    variable_obstacle_space,
+)
 from plastic_kinder.envs.state_utils import (
     obstruction_bounds,
     robot_downward_tool_offset,
@@ -67,6 +74,19 @@ def move_to_target_features(
     )
 
 
+def move_to_target_object_observation(
+    state: Any,
+    *,
+    suction_overlap: float,
+    max_obstructions: int,
+) -> dict[str, np.ndarray]:
+    return variable_obstacle_observation(
+        state,
+        contact_xy=target_contact_xy(state, suction_overlap),
+        max_obstructions=max_obstructions,
+    )
+
+
 def _unit_disk_action(action: np.ndarray) -> np.ndarray:
     action = np.asarray(action, dtype=np.float32).reshape(2)
     norm = float(np.linalg.norm(action))
@@ -94,6 +114,8 @@ class MoveToTargetContactNeuralController:
     suction_overlap: float = 0.003
     darm: float = 0.0
     deterministic: bool = True
+    observation_encoding: str = "flat"
+    max_obstructions: int = 1
 
     def reset(self) -> None:
         return None
@@ -122,10 +144,17 @@ class MoveToTargetContactNeuralController:
                 vacuum=0.0,
             )
 
-        features = move_to_target_features(
-            state,
-            suction_overlap=self.suction_overlap,
-        )
+        if self.observation_encoding == "object":
+            features = move_to_target_object_observation(
+                state,
+                suction_overlap=self.suction_overlap,
+                max_obstructions=self.max_obstructions,
+            )
+        else:
+            features = move_to_target_features(
+                state,
+                suction_overlap=self.suction_overlap,
+            )
         normalized_action, _state = self.model.predict(
             features,
             deterministic=self.deterministic,
@@ -163,6 +192,14 @@ def load_move_to_target_controller(
 
     move_cfg = cfg.get("skills", {}).get("move_to_push_pose", {})
     model = algorithm_class.load(str(policy_path))
+    if isinstance(model.observation_space, gym.spaces.Dict):
+        observation_encoding = "object"
+        max_obstructions = int(
+            model.observation_space["obstacles"].shape[0]
+        )
+    else:
+        observation_encoding = "flat"
+        max_obstructions = 1
     return MoveToTargetContactNeuralController(
         model=model,
         speed=move_cfg.get("speed", 0.04),
@@ -174,10 +211,12 @@ def load_move_to_target_controller(
         contact_eps=move_cfg.get("contact_eps", 0.003),
         suction_overlap=move_cfg.get("suction_overlap", 0.003),
         darm=move_cfg.get("darm", 0.0),
+        observation_encoding=observation_encoding,
+        max_obstructions=max_obstructions,
     )
 
 
-class MoveToTargetContactEnv(gym.Env[np.ndarray, np.ndarray]):
+class MoveToTargetContactEnv(gym.Env[Any, np.ndarray]):
     """Skill-level RL environment beginning after ClearObstruction."""
 
     metadata = {"render_modes": ["rgb_array"]}
@@ -188,12 +227,26 @@ class MoveToTargetContactEnv(gym.Env[np.ndarray, np.ndarray]):
         *,
         seed_start: int,
         seed_count: int,
+        observation_encoding: str = "object",
+        max_obstructions: int | None = None,
         render_mode: str | None = None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.base_env = KinderEnv(cfg["env_id"], render_mode=render_mode)
-        self.clear_block = make_obstruction2d_scripted_program(cfg).blocks[0]
+        self.obstruction_count = obstruction_count_from_config(cfg)
+        self.max_obstructions = (
+            int(max_obstructions)
+            if max_obstructions is not None
+            else self.obstruction_count
+        )
+        if self.obstruction_count > self.max_obstructions:
+            raise ValueError(
+                f"Environment has {self.obstruction_count} obstructions, but "
+                f"max_obstructions={self.max_obstructions}"
+            )
+        self.observation_encoding = observation_encoding
+        self.clear_blocks = make_clear_obstruction_blocks(cfg)
         self.seed_start = seed_start
         self.seed_count = seed_count
 
@@ -219,12 +272,25 @@ class MoveToTargetContactEnv(gym.Env[np.ndarray, np.ndarray]):
         self.step_penalty = float(train_cfg.get("step_penalty", 0.01))
         self.stuck_penalty = float(train_cfg.get("stuck_penalty", 0.05))
 
-        self.observation_space = gym.spaces.Box(
-            low=-np.inf,
-            high=np.inf,
-            shape=(FEATURE_DIM,),
-            dtype=np.float32,
-        )
+        if observation_encoding == "object":
+            self.observation_space = variable_obstacle_space(
+                self.max_obstructions
+            )
+        elif observation_encoding == "flat":
+            if self.obstruction_count != 1:
+                raise ValueError(
+                    "Flat observation encoding supports exactly one obstruction"
+                )
+            self.observation_space = gym.spaces.Box(
+                low=-np.inf,
+                high=np.inf,
+                shape=(FEATURE_DIM,),
+                dtype=np.float32,
+            )
+        else:
+            raise ValueError(
+                f"Unknown observation encoding: {observation_encoding}"
+            )
         self.action_space = gym.spaces.Box(
             low=-1.0,
             high=1.0,
@@ -236,7 +302,13 @@ class MoveToTargetContactEnv(gym.Env[np.ndarray, np.ndarray]):
         self._steps = 0
         self._episode_seed = seed_start
 
-    def _features(self, state: Any) -> np.ndarray:
+    def _features(self, state: Any) -> Any:
+        if self.observation_encoding == "object":
+            return move_to_target_object_observation(
+                state,
+                suction_overlap=self.suction_overlap,
+                max_obstructions=self.max_obstructions,
+            )
         return move_to_target_features(
             state,
             suction_overlap=self.suction_overlap,
@@ -267,11 +339,20 @@ class MoveToTargetContactEnv(gym.Env[np.ndarray, np.ndarray]):
                 )
             )
             obs, _info = self.base_env.reset(seed=episode_seed)
-            obs, clear_trace = self.clear_block.run(self.base_env, obs)
-            if clear_trace.success:
+            clear_steps = 0
+            clear_success = True
+            for clear_block in self.clear_blocks:
+                obs, clear_trace = clear_block.run(self.base_env, obs)
+                clear_steps += clear_trace.steps
+                if not clear_trace.success:
+                    clear_success = False
+                    break
+            if clear_success:
                 break
         else:
-            raise RuntimeError("Could not sample a successful ClearObstruction state")
+            raise RuntimeError(
+                "Could not sample a state where all obstructions were cleared"
+            )
 
         self._obs = obs
         self._steps = 0
@@ -280,13 +361,14 @@ class MoveToTargetContactEnv(gym.Env[np.ndarray, np.ndarray]):
         self._previous_distance = self._distance_to_contact(state)
         return self._features(state), {
             "seed": episode_seed,
-            "clear_steps": clear_trace.steps,
+            "clear_steps": clear_steps,
+            "obstruction_count": self.obstruction_count,
         }
 
     def step(
         self,
         action: np.ndarray,
-    ) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
+    ) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         if self._obs is None:
             raise RuntimeError("reset() must be called before step()")
 

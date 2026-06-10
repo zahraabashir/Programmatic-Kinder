@@ -168,6 +168,7 @@ class ClearObstructionController:
     """
 
     speed: float = 0.035
+    obstruction_index: int = 0
 
     # Position tolerances for center alignment and vertical contact.
     align_eps: float = 0.02
@@ -207,8 +208,12 @@ class ClearObstructionController:
         del obs
 
         robot = _as_vec(robot_xy(state))
-        obstruction = _as_vec(obstruction_xy(state))
-        obstruction_center = _as_vec(obstruction_center_xy(state))
+        obstruction = _as_vec(
+            obstruction_xy(state, index=self.obstruction_index)
+        )
+        obstruction_center = _as_vec(
+            obstruction_center_xy(state, index=self.obstruction_index)
+        )
         if self.clear_point is None:
             parking_center = np.array(
                 [self.parking_x, self.parking_y],
@@ -222,7 +227,7 @@ class ClearObstructionController:
         assert self.clear_point is not None
 
         contact_base_y = (
-            obstruction_top_y(state)
+            obstruction_top_y(state, index=self.obstruction_index)
             + robot_downward_tool_offset(state)
             - self.suction_overlap
         )

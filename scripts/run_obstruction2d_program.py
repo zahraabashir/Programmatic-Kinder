@@ -17,6 +17,7 @@ from plastic_kinder.dsl.programs import (
     make_obstruction2d_neural_move_program,
     make_obstruction2d_scripted_program,
 )
+from plastic_kinder.dsl.grammar import make_obstruction2d_grammar
 from plastic_kinder.envs.kinder_env import KinderEnv
 from plastic_kinder.evaluation.rollout import run_episode
 from plastic_kinder.utils.config import load_yaml
@@ -98,8 +99,15 @@ def main() -> None:
     parser.add_argument("--fps", type=int, default=20)
     parser.add_argument(
         "--program",
-        choices=["scripted", "neural-move"],
+        choices=["scripted", "neural-move", "grammar"],
         default="scripted",
+    )
+    parser.add_argument(
+        "--primitive-sequence",
+        type=str,
+        help=(
+            "Comma-separated grammar primitives required by --program grammar."
+        ),
     )
     parser.add_argument(
         "--policy",
@@ -118,7 +126,27 @@ def main() -> None:
     env_id = cfg.get("env_id", "kinder/Obstruction2D-o1-v0")
     seeds = make_seeds(cfg, args.split, args.num_episodes)
 
-    if args.program == "neural-move":
+    if args.program == "grammar":
+        if args.primitive_sequence is None:
+            parser.error(
+                "--primitive-sequence is required by --program grammar"
+            )
+        primitive_names = [
+            name.strip()
+            for name in args.primitive_sequence.split(",")
+            if name.strip()
+        ]
+        grammar = make_obstruction2d_grammar(
+            cfg,
+            max_program_length=int(
+                cfg.get("search", {}).get("max_program_length", 3)
+            ),
+        )
+        try:
+            program = grammar.make_program(primitive_names)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif args.program == "neural-move":
         if args.policy is None:
             parser.error("--policy is required by --program neural-move")
         from plastic_kinder.policies.move_to_target import (

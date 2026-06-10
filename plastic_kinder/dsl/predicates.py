@@ -93,16 +93,23 @@ def point_segment_distance(
     return float(np.linalg.norm(p - projection))
 
 
-def obstruction_between_target_and_goal(state: Any, margin: float = 0.10) -> bool:
+def obstruction_between_target_and_goal(
+    state: Any,
+    margin: float = 0.10,
+    index: int = 0,
+) -> bool:
     """Check whether the obstruction center lies inside the target-goal corridor."""
     target = target_block_center_xy(state)
     goal = target_surface_center_xy(state)
-    obs = obstruction_center_xy(state)
+    obs = obstruction_center_xy(state, index=index)
     return point_segment_distance(obs, target, goal) <= margin
 
 
-def obstruction_overlaps_goal(state: Any) -> bool:
-    obs_left, obs_right, obs_bottom, obs_top = obstruction_bounds(state)
+def obstruction_overlaps_goal(state: Any, index: int = 0) -> bool:
+    obs_left, obs_right, obs_bottom, obs_top = obstruction_bounds(
+        state,
+        index=index,
+    )
     goal_left, goal_right, goal_bottom, goal_top = target_surface_bounds(state)
     return (
         obs_left < goal_right
@@ -117,9 +124,10 @@ def obstruction_at_parking_point(
     parking_x: float,
     parking_y: float,
     eps: float = 0.05,
+    index: int = 0,
 ) -> bool:
     return euclidean_distance(
-        obstruction_center_xy(state),
+        obstruction_center_xy(state, index=index),
         (parking_x, parking_y),
     ) <= eps
 
@@ -128,8 +136,32 @@ def vacuum_is_off(state: Any) -> bool:
     return robot_vacuum(state) <= 0.5
 
 
-def corridor_clear(state: Any, margin: float = 0.10) -> bool:
+def obstruction_clear(
+    state: Any,
+    margin: float = 0.10,
+    index: int = 0,
+) -> bool:
     return (
-        not obstruction_between_target_and_goal(state, margin=margin)
-        and not obstruction_overlaps_goal(state)
+        not obstruction_between_target_and_goal(
+            state,
+            margin=margin,
+            index=index,
+        )
+        and not obstruction_overlaps_goal(state, index=index)
     )
+
+
+def all_obstructions_clear(
+    state: Any,
+    count: int,
+    margin: float = 0.10,
+) -> bool:
+    return all(
+        obstruction_clear(state, margin=margin, index=index)
+        for index in range(count)
+    )
+
+
+def corridor_clear(state: Any, margin: float = 0.10) -> bool:
+    """Backward-compatible o1 predicate."""
+    return obstruction_clear(state, margin=margin, index=0)

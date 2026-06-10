@@ -9,6 +9,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from plastic_kinder.policies.move_to_target import MoveToTargetContactEnv
+from plastic_kinder.policies.obstacle_encoder import (
+    PermutationInvariantObstacleExtractor,
+)
 from plastic_kinder.utils.config import load_yaml
 
 
@@ -27,6 +30,12 @@ def main() -> None:
         default=None,
     )
     parser.add_argument("--algorithm", choices=["ppo", "sac"], default="ppo")
+    parser.add_argument(
+        "--observation-encoding",
+        choices=["object", "flat"],
+        default=None,
+    )
+    parser.add_argument("--max-obstructions", type=int, default=None)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
@@ -53,6 +62,16 @@ def main() -> None:
         else int(train_cfg.get("total_timesteps", 100_000))
     )
     algorithm_cfg = train_cfg.get(args.algorithm, {})
+    encoder_cfg = train_cfg.get("obstacle_encoder", {})
+    observation_encoding = (
+        args.observation_encoding
+        or str(train_cfg.get("observation_encoding", "object"))
+    )
+    max_obstructions = (
+        args.max_obstructions
+        if args.max_obstructions is not None
+        else int(train_cfg.get("max_obstructions", 4))
+    )
     output = args.output or Path(
         f"outputs/policies/move_to_target_{args.algorithm}"
     )
@@ -62,22 +81,43 @@ def main() -> None:
             cfg,
             seed_start=int(seed_cfg.get("train_start", 0)),
             seed_count=int(seed_cfg.get("train_count", 1000)),
+            observation_encoding=observation_encoding,
+            max_obstructions=max_obstructions,
         )
     )
     try:
+        policy_kwargs: dict[str, object] = {
+            "net_arch": list(train_cfg.get("hidden_sizes", [64, 64]))
+        }
+        policy_name = "MlpPolicy"
+        if observation_encoding == "object":
+            policy_name = "MultiInputPolicy"
+            policy_kwargs.update(
+                {
+                    "features_extractor_class": (
+                        PermutationInvariantObstacleExtractor
+                    ),
+                    "features_extractor_kwargs": {
+                        "global_embedding_dim": int(
+                            encoder_cfg.get("global_embedding_dim", 32)
+                        ),
+                        "obstacle_embedding_dim": int(
+                            encoder_cfg.get("obstacle_embedding_dim", 32)
+                        ),
+                    },
+                }
+            )
         common_kwargs = {
             "learning_rate": float(train_cfg.get("learning_rate", 3e-4)),
             "gamma": float(train_cfg.get("gamma", 0.99)),
-            "policy_kwargs": {
-                "net_arch": list(train_cfg.get("hidden_sizes", [64, 64]))
-            },
+            "policy_kwargs": policy_kwargs,
             "verbose": 1,
             "seed": args.seed,
             "device": args.device,
         }
         if args.algorithm == "ppo":
             model = PPO(
-                "MlpPolicy",
+                policy_name,
                 env,
                 n_steps=int(algorithm_cfg.get("n_steps", 512)),
                 batch_size=int(algorithm_cfg.get("batch_size", 64)),
@@ -85,7 +125,7 @@ def main() -> None:
             )
         else:
             model = SAC(
-                "MlpPolicy",
+                policy_name,
                 env,
                 buffer_size=int(algorithm_cfg.get("buffer_size", 200_000)),
                 learning_starts=int(
@@ -107,6 +147,10 @@ def main() -> None:
     print(
         f"Saved {args.algorithm.upper()} policy to "
         f"{output.with_suffix('.zip')}"
+    )
+    print(
+        f"Observation encoding: {observation_encoding}; "
+        f"max_obstructions: {max_obstructions}"
     )
 
 
