@@ -431,7 +431,7 @@ class PolicyAstValidator(ast.NodeVisitor):
             )
         if len(top_level_functions) != len(tree.body):
             raise PolicyValidationError(
-                "Only top-level function definitions are allowed"
+                "Only function definitions are allowed at module scope"
             )
         self.function_names = {function.name for function in functions}
         if "policy" not in self.function_names:
