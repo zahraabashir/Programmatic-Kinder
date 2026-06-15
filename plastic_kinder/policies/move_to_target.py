@@ -427,9 +427,10 @@ class MoveToTargetContactEnv(gym.Env[Any, np.ndarray]):
         if success:
             reward += self.success_reward
 
-        env_done = result.terminated or result.truncated
-        terminated = bool(success or env_done)
-        truncated = bool(not terminated and self._steps >= self.max_steps)
+        env_terminated = bool(result.terminated)
+        env_truncated = bool(result.truncated)
+        terminated = bool(success or env_terminated)
+        truncated = bool(env_truncated or (not terminated and self._steps >= self.max_steps))
         info = {
             "seed": self._episode_seed,
             "success": success,
