@@ -1,0 +1,40 @@
+{
+  "candidates": [
+    {
+      "name": "simple_phase_policy",
+      "symbolic_program": "ClearObstruction ; AcquireTarget ; PushTargetToGoal",
+      "symbols": [
+        {
+          "name": "ClearObstruction",
+          "objective": "Attach to the obstruction and move it to a clear parking location.",
+          "termination_condition": "The obstruction is within tolerance of the parking location."
+        },
+        {
+          "name": "AcquireTarget",
+          "objective": "Align with the target contact point and attach the vacuum.",
+          "termination_condition": "The target attachment settling steps are complete."
+        },
+        {
+          "name": "PushTargetToGoal",
+          "objective": "Move the attached target toward the goal.",
+          "termination_condition": "The environment reports that the target is at the goal."
+        }
+      ],
+      "source": "def go(api, destination, vacuum):\n    return api.move_towards(destination, 0.03, vacuum=vacuum)\n\ndef policy(api, memory):\n    phase = memory.get(\"phase\", \"clear_align\")\n    robot = api.robot_xy()\n    obstruction = api.obstruction_center(0)\n    obstruction_top = api.obstruction_top_y(0)\n    contact_y = obstruction_top + api.tool_offset() - 0.003\n\n    if phase == \"clear_align\":\n        destination = (obstruction[0], max(robot[1], contact_y + 0.15))\n        if abs(robot[0] - obstruction[0]) < 0.02:\n            memory[\"phase\"] = \"clear_descend\"\n            return api.action(0.0, 0.0, vacuum=0.0)\n        return go(api, destination, 0.0)\n\n    if phase == \"clear_descend\":\n        destination = (obstruction[0], contact_y)\n        if api.distance(robot, destination) < 0.01:\n            memory[\"phase\"] = \"clear_attach\"\n            memory[\"count\"] = 0\n            return api.action(0.0, 0.0, vacuum=1.0)\n        return go(api, destination, 0.0)\n\n    if phase == \"clear_attach\":\n        count = memory.get(\"count\", 0) + 1\n        memory[\"count\"] = count\n        if count >= 5:\n            memory[\"phase\"] = \"clear_drag\"\n            memory[\"drag_x\"] = robot[0] + 1.30 - obstruction[0]\n            memory[\"drag_y\"] = robot[1] + 0.60 - obstruction[1]\n        return api.action(0.0, 0.0, vacuum=1.0)\n\n    if phase == \"clear_drag\":\n        destination = (memory.get(\"drag_x\", robot[0]), memory.get(\"drag_y\", robot[1]))\n        if api.distance(obstruction, (1.30, 0.60)) < 0.05:\n            memory[\"phase\"] = \"target_align\"\n            return api.action(0.0, 0.0, vacuum=0.0)\n        return go(api, destination, 1.0)\n\n    target_contact = api.target_contact(0.003)\n    if phase == \"target_align\":\n        destination = (target_contact[0], max(robot[1], target_contact[1] + 0.15))\n        if abs(robot[0] - target_contact[0]) < 0.02:\n            memory[\"phase\"] = \"target_descend\"\n            return api.action(0.0, 0.0, vacuum=0.0)\n        return go(api, destination, 0.0)\n\n    if phase == \"target_descend\":\n        if api.distance(robot, target_contact) < 0.01:\n            memory[\"phase\"] = \"target_attach\"\n            memory[\"count\"] = 0\n            return api.action(0.0, 0.0, vacuum=1.0)\n        return go(api, target_contact, 0.0)\n\n    if phase == \"target_attach\":\n        count = memory.get(\"count\", 0) + 1\n        memory[\"count\"] = count\n        if count >= 5:\n            memory[\"phase\"] = \"push\"\n        return api.action(0.0, 0.0, vacuum=1.0)\n\n    goal = api.goal_center()\n    target = api.target_center()\n    return api.action(0.035 if goal[0] > target[0] else -0.035, 0.0, vacuum=1.0)\n",
+      "rationale": "Defines its own clear, contact, attach, and push phases using only the low-level API."
+    },
+    {
+      "name": "unsafe_import",
+      "symbolic_program": "UnsafeNoOp",
+      "symbols": [
+        {
+          "name": "UnsafeNoOp",
+          "objective": "Demonstrate rejection of imported code.",
+          "termination_condition": "The validator rejects the candidate."
+        }
+      ],
+      "source": "import os\n\ndef policy(api, memory):\n    return api.action(0.0, 0.0)\n",
+      "rationale": "Intentionally invalid candidate for validator testing."
+    }
+  ]
+}
