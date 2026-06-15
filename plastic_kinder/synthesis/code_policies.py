@@ -27,8 +27,8 @@ from plastic_kinder.envs.state_utils import (
 )
 
 
-CACHE_VERSION = 1
-PROMPT_VERSION = 4
+CACHE_VERSION = 2
+PROMPT_VERSION = 5
 MAX_SOURCE_CHARS = 20_000
 MAX_FUNCTIONS = 20
 
@@ -98,6 +98,8 @@ DISALLOWED_NODES = (
     ast.YieldFrom,
 )
 
+RESERVED_PROGRAM_WORDS = {"else", "for", "if", "while"}
+
 
 def default_task_description(num_obstructions: int) -> str:
     obstruction_text = (
@@ -149,23 +151,26 @@ def build_prompts(
     num_candidates: int,
 ) -> tuple[str, str]:
     system_prompt = (
-        "You write compact symbolic robot policies from a low-level API. "
-        "Invent high-level symbolic skills and implement them with useful "
-        "helper functions and a persistent phase-based state machine. Return "
-        "both a readable symbolic program and executable Python source. No "
-        "task-level primitives are supplied. The runtime validates and "
-        "sandboxes the code."
+        "You write compact sequential symbolic robot programs from a "
+        "low-level API. Invent high-level skills, order them in a linear "
+        "program, and implement each skill independently. Conditional, "
+        "recovery, and phase logic belongs inside a skill; the top-level "
+        "program contains only an ordered list of skill names. No task-level "
+        "primitives are supplied. The runtime validates and sandboxes each "
+        "skill and advances the sequence when the current skill returns done."
     )
     user_prompt = f"""Task:
 {task_description}
 
 Low-level API:
 {low_level_api_description(num_obstructions)}
-Required interface:
-def policy(api, memory):
-    # memory is a persistent dict, initially empty.
-    # Define and call your own helper functions as needed.
-    # Return exactly one action from api.action(...) or api.move_towards(...).
+Required skill interface:
+def skill(api, memory):
+    # memory is private to this skill and persists while the program runs.
+    # Internal conditionals, recovery logic, and helper functions are allowed.
+    # Return exactly: (action, done)
+    # action comes from api.action(...) or api.move_towards(...).
+    # done is True exactly when this skill's objective is complete.
 
 Restrictions:
 - No imports, classes, loops, recursion, exceptions, file/network access, or globals.
@@ -175,22 +180,24 @@ Restrictions:
   helper functions, and the documented api methods.
 - memory is a normal persistent dictionary; use item reads/writes or its
   standard public dictionary methods.
-- Every control-flow path in policy must return an action.
+- Every control-flow path in skill must return exactly (action, done).
+- A skill that is unnecessary in the current state should return a safe
+  no-op action and done=True immediately.
+- Skills cannot invoke, skip, branch to, or repeat other skills. Only the
+  trusted sequential executor advances the program.
 
 Return up to {num_candidates} distinct candidate policies, ordered from most
 to least likely to solve the task. For each candidate include:
 - A short name.
-- symbolic_program: a compact program using symbols invented by you, for
-  example:
-  If(ObstructionBlocksCorridor, ClearObstruction) ;
-  AcquireTarget ; MoveTargetToGoal ; ReleaseTarget
-- symbols: definitions for every invented callable symbol. Each definition
-  has a name, objective, and termination_condition.
-- Python source implementing the same symbolic structure through
-  policy(api, memory). Phase names should clearly correspond to the symbols.
-- The source field must contain raw Python beginning with def policy(...) or a
-  helper definition. Do not wrap it in Markdown ```python fences and do not
-  include explanatory prose inside the source field.
+- program: a non-empty ordered list of invented skill names, for example:
+  ["ClearObstruction", "AcquireTarget", "MoveTargetToGoal", "ReleaseTarget"]
+- skills: exactly one definition for every name in program. Each definition
+  contains name, objective, termination_condition, and source.
+- Each skill source implements only that skill through skill(api, memory).
+- The source field must contain raw Python beginning with def skill(...) or a
+  helper definition. Do not wrap it in Markdown ```python fences.
+- Do not put If, Else, branching, or control syntax in program. Put all
+  state-dependent logic inside the relevant skill implementation.
 - A brief rationale.
 """
     return system_prompt, user_prompt
@@ -206,11 +213,12 @@ def build_repair_prompts(
     iteration: int,
 ) -> tuple[str, str]:
     system_prompt = (
-        "You repair symbolic robot policy code using empirical rollout "
-        "feedback. Keep the perception and control API exactly fixed. You may "
-        "change the symbolic program, phase machine, geometry, thresholds, "
-        "and helper functions, but you may not invent new api methods or rely "
-        "on capabilities outside the documented interface."
+        "You repair sequential symbolic robot programs using empirical "
+        "rollout feedback. Keep the perception and control API exactly fixed. "
+        "The top-level program is only a linear list of skills. Conditional, "
+        "phase, and recovery logic must remain inside individual skills. You "
+        "may change the sequence and skill implementations, but may not invent "
+        "new api methods or capabilities outside the documented interface."
     )
     user_prompt = f"""Task:
 {task_description}
@@ -219,16 +227,11 @@ This is repair iteration {iteration}.
 
 Fixed low-level API (it cannot be extended during repair):
 {low_level_api_description(num_obstructions)}
-Previous symbolic program:
-{candidate["symbolic_program"]}
+Previous sequential program:
+{json.dumps(candidate["program"], indent=2)}
 
-Previous symbol definitions:
-{json.dumps(candidate["symbols"], indent=2)}
-
-Previous executable policy:
-```python
-{candidate["source"]}
-```
+Previous skill definitions and implementations:
+{json.dumps(candidate["skills"], indent=2)}
 
 Evaluation feedback from a fixed synthesis seed set:
 {json.dumps(diagnostics, indent=2)}
@@ -237,20 +240,24 @@ Repair requirements:
 - Diagnose the observed failures before changing the code.
 - Use only the fixed documented API. Do not propose or call new API methods,
   learned policies, planners, external libraries, or supplied task primitives.
-- Preserve useful parts of the previous policy, but revise any symbolic skill,
-  transition, geometry, threshold, or action logic implicated by feedback.
+- Preserve useful skills and their sources verbatim when they are not
+  implicated by feedback. Revise the failing skill's internal phases,
+  geometry, thresholds, termination condition, or action logic.
+- The program must remain a non-empty linear list of skill names. Do not put
+  If, Else, predicates, branches, retries, or parentheses in program.
+- State-dependent skipping belongs inside a skill: return a safe no-op and
+  done=True when that skill is unnecessary.
 - A vacuum command is not proof that an object is attached; use observable
   motion and persistent state carefully.
 - Robot coordinates describe the robot base. Use api.target_contact() and
   api.tool_offset()/api.obstruction_top_y() when reasoning about top contact.
 - Avoid transitions that depend on reaching collision-infeasible points.
 - Return up to {num_candidates} repaired alternatives.
-- Each alternative must include name, symbolic_program, symbols, source, and
-  rationale, using the same response format as initial synthesis.
-- The source field must be raw Python only. Do not wrap it in Markdown
-  ```python fences or place commentary outside Python comments.
-- The Python source must define policy(api, memory) and return one 5D action
-  on every path.
+- Each alternative must include name, program, skills, and rationale using
+  the same response format as initial synthesis.
+- Every program name must have exactly one matching skill definition.
+- Each skill source must be raw Python defining skill(api, memory).
+- Every path through a skill must return (one 5D action, one bool done).
 """
     return system_prompt, user_prompt
 
@@ -320,57 +327,6 @@ def normalize_python_source(source: str) -> str:
     return body + "\n"
 
 
-def _symbol_name(phase: str) -> str:
-    return "".join(part.capitalize() for part in phase.split("_") if part)
-
-
-def _infer_symbolic_metadata(source: str) -> tuple[str, list[dict[str, str]]]:
-    """Provide readable metadata for older cached responses."""
-    try:
-        tree = ast.parse(source, mode="exec")
-    except SyntaxError:
-        return "GeneratedPolicy", [
-            {
-                "name": "GeneratedPolicy",
-                "objective": "Execute the generated controller.",
-                "termination_condition": "The controller reports task completion.",
-            }
-        ]
-
-    phases: list[str] = []
-    for node in ast.walk(tree):
-        phase = None
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Subscript)
-            and isinstance(node.targets[0].value, ast.Name)
-            and node.targets[0].value.id == "memory"
-            and isinstance(node.targets[0].slice, ast.Constant)
-            and node.targets[0].slice.value == "phase"
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            phase = node.value.value
-        if phase and phase not in {"init", "done"} and phase not in phases:
-            phases.append(phase)
-
-    if not phases:
-        phases = ["generated_policy"]
-    names = [_symbol_name(phase) for phase in phases]
-    definitions = [
-        {
-            "name": name,
-            "objective": phase.replace("_", " ").capitalize() + ".",
-            "termination_condition": (
-                f"The controller transitions out of phase '{phase}'."
-            ),
-        }
-        for phase, name in zip(phases, names)
-    ]
-    return " ; ".join(names), definitions
-
-
 def normalize_proposal(data: dict[str, Any]) -> dict[str, Any]:
     if "candidates" not in data and isinstance(data.get("proposal"), dict):
         data = data["proposal"]
@@ -382,51 +338,99 @@ def normalize_proposal(data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(candidate, dict):
             raise ValueError(f"Candidate {index} must be an object")
         name = candidate.get("name")
-        source = candidate.get("source")
         rationale = candidate.get("rationale", "")
-        symbolic_program = candidate.get("symbolic_program")
-        symbols = candidate.get("symbols")
+        program = candidate.get("program")
+        skills = candidate.get("skills")
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"Candidate {index}.name must be a non-empty string")
-        if not isinstance(source, str) or not source.strip():
+        if not isinstance(program, list) or not program:
             raise ValueError(
-                f"Candidate {index}.source must be a non-empty string"
+                f"Candidate {index}.program must be a non-empty list"
             )
         if not isinstance(rationale, str):
             raise ValueError(f"Candidate {index}.rationale must be a string")
-        symbolic_source = "llm"
-        if not isinstance(symbolic_program, str) or not symbolic_program.strip():
-            symbolic_program, symbols = _infer_symbolic_metadata(source)
-            symbolic_source = "inferred_from_legacy_source"
-        if not isinstance(symbols, list) or not symbols:
-            raise ValueError(f"Candidate {index}.symbols must be a non-empty list")
-        normalized_symbols = []
-        for symbol_index, symbol in enumerate(symbols):
-            if not isinstance(symbol, dict):
+        normalized_program = []
+        for skill_index, skill_name in enumerate(program):
+            if not isinstance(skill_name, str) or not skill_name.strip():
                 raise ValueError(
-                    f"Candidate {index}.symbols[{symbol_index}] must be an object"
+                    f"Candidate {index}.program[{skill_index}] must be "
+                    "a non-empty string"
                 )
-            normalized_symbol = {}
+            normalized_name = skill_name.strip()
+            if (
+                not normalized_name.isidentifier()
+                or normalized_name.lower() in RESERVED_PROGRAM_WORDS
+            ):
+                raise ValueError(
+                    f"Candidate {index}.program[{skill_index}] must be a "
+                    "plain skill identifier, not control syntax"
+                )
+            normalized_program.append(normalized_name)
+        if len(set(normalized_program)) != len(normalized_program):
+            raise ValueError(
+                f"Candidate {index}.program cannot repeat a skill name"
+            )
+        if not isinstance(skills, list) or not skills:
+            raise ValueError(
+                f"Candidate {index}.skills must be a non-empty list"
+            )
+        normalized_skills = []
+        defined_names: set[str] = set()
+        for skill_index, skill in enumerate(skills):
+            if not isinstance(skill, dict):
+                raise ValueError(
+                    f"Candidate {index}.skills[{skill_index}] must be an object"
+                )
+            normalized_skill = {}
             for field_name in (
                 "name",
                 "objective",
                 "termination_condition",
+                "source",
             ):
-                value = symbol.get(field_name)
+                value = skill.get(field_name)
                 if not isinstance(value, str) or not value.strip():
                     raise ValueError(
-                        f"Candidate {index}.symbols[{symbol_index}]."
+                        f"Candidate {index}.skills[{skill_index}]."
                         f"{field_name} must be a non-empty string"
                     )
-                normalized_symbol[field_name] = value.strip()
-            normalized_symbols.append(normalized_symbol)
+                normalized_skill[field_name] = value.strip()
+            skill_name = normalized_skill["name"]
+            if (
+                not skill_name.isidentifier()
+                or skill_name.lower() in RESERVED_PROGRAM_WORDS
+            ):
+                raise ValueError(
+                    f"Candidate {index}.skills[{skill_index}].name must be "
+                    "a plain skill identifier"
+                )
+            if skill_name in defined_names:
+                raise ValueError(
+                    f"Candidate {index} defines skill {skill_name!r} twice"
+                )
+            defined_names.add(skill_name)
+            normalized_skill["source"] = normalize_python_source(
+                normalized_skill["source"]
+            )
+            normalized_skills.append(normalized_skill)
+
+        program_names = set(normalized_program)
+        missing = program_names - defined_names
+        unused = defined_names - program_names
+        if missing:
+            raise ValueError(
+                f"Candidate {index} has no definitions for program skills: "
+                f"{sorted(missing)}"
+            )
+        if unused:
+            raise ValueError(
+                f"Candidate {index} defines unused skills: {sorted(unused)}"
+            )
         normalized.append(
             {
                 "name": name.strip(),
-                "symbolic_program": symbolic_program.strip(),
-                "symbols": normalized_symbols,
-                "symbolic_program_source": symbolic_source,
-                "source": normalize_python_source(source),
+                "program": normalized_program,
+                "skills": normalized_skills,
                 "rationale": rationale,
             }
         )
@@ -453,28 +457,28 @@ def query_openai(
             "`python -m pip install -e '.[llm]'`."
         ) from exc
 
-    class SymbolDefinition(BaseModel):
+    class SkillDefinition(BaseModel):
         name: str
         objective: str
         termination_condition: str
+        source: str
 
     class CodePolicyCandidate(BaseModel):
         name: str
-        symbolic_program: str
-        symbols: list[SymbolDefinition]
-        source: str
+        program: list[str]
+        skills: list[SkillDefinition]
         rationale: str
 
     class CodePolicyProposal(BaseModel):
         candidates: list[CodePolicyCandidate]
 
     CodePolicyCandidate.model_rebuild(
-        _types_namespace={"SymbolDefinition": SymbolDefinition}
+        _types_namespace={"SkillDefinition": SkillDefinition}
     )
     CodePolicyProposal.model_rebuild(
         _types_namespace={
             "CodePolicyCandidate": CodePolicyCandidate,
-            "SymbolDefinition": SymbolDefinition,
+            "SkillDefinition": SkillDefinition,
         }
     )
 
@@ -497,7 +501,8 @@ class PolicyValidationError(ValueError):
 
 
 class PolicyAstValidator(ast.NodeVisitor):
-    def __init__(self) -> None:
+    def __init__(self, entrypoint: str) -> None:
+        self.entrypoint = entrypoint
         self.function_names: set[str] = set()
         self.current_function: str | None = None
         self.call_graph: dict[str, set[str]] = {}
@@ -524,9 +529,9 @@ class PolicyAstValidator(ast.NodeVisitor):
                 "Only function definitions are allowed at module scope"
             )
         self.function_names = {function.name for function in functions}
-        if "policy" not in self.function_names:
+        if self.entrypoint not in self.function_names:
             raise PolicyValidationError(
-                "Generated source must define policy(api, memory)"
+                f"Generated source must define {self.entrypoint}(api, memory)"
             )
         self.call_graph = {name: set() for name in self.function_names}
         self.visit(tree)
@@ -553,7 +558,7 @@ class PolicyAstValidator(ast.NodeVisitor):
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         if node.decorator_list:
             raise PolicyValidationError("Decorators are not allowed")
-        if node.name == "policy":
+        if node.name == self.entrypoint:
             positional_args = [
                 *node.args.posonlyargs,
                 *node.args.args,
@@ -567,7 +572,8 @@ class PolicyAstValidator(ast.NodeVisitor):
                 or node.args.kwonlyargs
             ):
                 raise PolicyValidationError(
-                    "policy must have exactly the arguments (api, memory)"
+                    f"{self.entrypoint} must have exactly the arguments "
+                    "(api, memory)"
                 )
         previous_function = self.current_function
         self.current_function = node.name
@@ -617,22 +623,22 @@ class PolicyAstValidator(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def compile_policy(source: str) -> Callable[[Any, dict[str, Any]], Any]:
+def compile_skill(source: str) -> Callable[[Any, dict[str, Any]], Any]:
     if len(source) > MAX_SOURCE_CHARS:
         raise PolicyValidationError(
-            f"Generated source exceeds {MAX_SOURCE_CHARS} characters"
+            f"Generated skill source exceeds {MAX_SOURCE_CHARS} characters"
         )
     try:
         tree = ast.parse(source, mode="exec")
     except SyntaxError as exc:
         raise PolicyValidationError(f"Syntax error: {exc}") from exc
-    PolicyAstValidator().validate(tree)
+    PolicyAstValidator(entrypoint="skill").validate(tree)
     namespace: dict[str, Any] = {"__builtins__": SAFE_BUILTINS}
-    exec(compile(tree, "<llm-policy>", "exec"), namespace, namespace)
-    policy = namespace.get("policy")
-    if not callable(policy):
-        raise PolicyValidationError("policy is not callable")
-    return policy
+    exec(compile(tree, "<llm-skill>", "exec"), namespace, namespace)
+    skill = namespace.get("skill")
+    if not callable(skill):
+        raise PolicyValidationError("skill is not callable")
+    return skill
 
 
 @dataclass
@@ -724,21 +730,102 @@ class PolicyApi:
         )
 
 
+def _validated_action(action: Any) -> np.ndarray:
+    array = np.asarray(action, dtype=np.float32)
+    if array.shape != (5,):
+        raise ValueError(
+            f"Generated skill returned action shape {array.shape}; expected (5,)"
+        )
+    if not np.all(np.isfinite(array)):
+        raise ValueError("Generated skill returned non-finite action values")
+    return array
+
+
 @dataclass
 class GeneratedPolicy:
-    policy_fn: Callable[[PolicyApi, dict[str, Any]], Any]
-    memory: dict[str, Any] = field(default_factory=dict)
+    program: list[str]
+    skill_fns: dict[str, Callable[[PolicyApi, dict[str, Any]], Any]]
+    skill_memories: dict[str, dict[str, Any]] = field(default_factory=dict)
+    program_index: int = 0
+    completed: bool = False
+    last_executed_skill: str = "<unset>"
+
+    def __post_init__(self) -> None:
+        if not self.program:
+            raise ValueError("Generated program must contain at least one skill")
+        missing = set(self.program) - set(self.skill_fns)
+        if missing:
+            raise ValueError(f"Missing compiled skills: {sorted(missing)}")
+        self.reset()
+
+    @property
+    def current_skill(self) -> str:
+        if self.completed:
+            return "<complete>"
+        return self.program[self.program_index]
+
+    @property
+    def memory(self) -> dict[str, Any]:
+        if self.completed:
+            return {}
+        return self.skill_memories[self.current_skill]
 
     def reset(self) -> None:
-        self.memory = {}
+        self.skill_memories = {name: {} for name in self.program}
+        self.program_index = 0
+        self.completed = False
+        self.last_executed_skill = "<unset>"
 
     def act(self, state: Any) -> np.ndarray:
-        action = self.policy_fn(PolicyApi(state), self.memory)
-        array = np.asarray(action, dtype=np.float32)
-        if array.shape != (5,):
+        api = PolicyApi(state)
+        if self.completed:
+            self.last_executed_skill = "<complete>"
+            return api.action(0.0, 0.0, vacuum=0.0)
+
+        skill_name = self.current_skill
+        self.last_executed_skill = skill_name
+        result = self.skill_fns[skill_name](
+            api,
+            self.skill_memories[skill_name],
+        )
+        if not isinstance(result, (tuple, list)) or len(result) != 2:
             raise ValueError(
-                f"Generated policy returned shape {array.shape}; expected (5,)"
+                f"Skill {skill_name!r} must return exactly (action, done)"
             )
-        if not np.all(np.isfinite(array)):
-            raise ValueError("Generated policy returned non-finite action values")
+        action, done = result
+        if not isinstance(done, (bool, np.bool_)):
+            raise ValueError(
+                f"Skill {skill_name!r} returned non-boolean done={done!r}"
+            )
+        array = _validated_action(action)
+        if bool(done):
+            self.program_index += 1
+            if self.program_index >= len(self.program):
+                self.program_index = len(self.program) - 1
+                self.completed = True
         return array
+
+
+def compile_candidate(
+    candidate: dict[str, Any],
+) -> dict[str, Callable[[PolicyApi, dict[str, Any]], Any]]:
+    skill_fns = {}
+    for definition in candidate["skills"]:
+        try:
+            skill_fns[definition["name"]] = compile_skill(
+                definition["source"]
+            )
+        except PolicyValidationError as exc:
+            raise PolicyValidationError(
+                f"Skill {definition['name']!r}: {exc}"
+            ) from exc
+    return skill_fns
+
+
+def policy_bundle(candidate: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": candidate["name"],
+        "program": candidate["program"],
+        "skills": candidate["skills"],
+        "rationale": candidate.get("rationale", ""),
+    }

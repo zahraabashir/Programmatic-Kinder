@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections import Counter
 from typing import Any
 
@@ -13,7 +14,7 @@ from plastic_kinder.synthesis.code_policies import (
     GeneratedPolicy,
     PolicyApi,
     PolicyValidationError,
-    compile_policy,
+    compile_candidate,
 )
 
 
@@ -54,12 +55,13 @@ def _distance(a: list[float], b: list[float]) -> float:
 def evaluate_candidate(
     *,
     cfg: dict[str, Any],
-    policy_fn: Any,
+    candidate: dict[str, Any],
+    skill_fns: dict[str, Any],
     seeds: list[int],
     max_steps: int,
 ) -> dict[str, Any]:
     env = KinderEnv(cfg["env_id"])
-    policy = GeneratedPolicy(policy_fn)
+    policy = GeneratedPolicy(candidate["program"], skill_fns)
     num_obstructions = int(cfg.get("task", {}).get("num_obstructions", 1))
     target_goal_eps = float(
         cfg.get("predicates", {}).get("target_goal_eps", 0.06)
@@ -81,12 +83,12 @@ def evaluate_candidate(
             success = initially_solved
             error = None
             steps = 0
-            phase_counts: Counter[str] = Counter()
-            phase_transitions: list[dict[str, Any]] = []
-            last_phase = "<unset>"
-            longest_phase = "<unset>"
-            longest_phase_steps = 0
-            current_phase_steps = 0
+            skill_counts: Counter[str] = Counter()
+            skill_transitions: list[dict[str, Any]] = []
+            last_skill = "<unset>"
+            longest_skill = "<unset>"
+            longest_skill_steps = 0
+            current_skill_steps = 0
             stalled_command_steps = 0
             max_stalled_command_steps = 0
             current_stalled_steps = 0
@@ -97,7 +99,8 @@ def evaluate_candidate(
             else:
                 for steps in range(1, max_steps + 1):
                     state = env.devectorize(obs)
-                    before_phase = str(
+                    before_skill = policy.current_skill
+                    before_internal_phase = str(
                         policy.memory.get("phase", "<unset>")
                     )
                     robot_before = PolicyApi(state).robot_xy()
@@ -111,26 +114,32 @@ def evaluate_candidate(
                         error = f"{type(exc).__name__}: {exc}"
                         break
 
-                    after_phase = str(
+                    executed_skill = policy.last_executed_skill
+                    after_skill = policy.current_skill
+                    after_internal_phase = str(
                         policy.memory.get("phase", "<unset>")
                     )
-                    phase_counts[after_phase] += 1
-                    if after_phase == last_phase:
-                        current_phase_steps += 1
+                    skill_counts[executed_skill] += 1
+                    if executed_skill == last_skill:
+                        current_skill_steps += 1
                     else:
-                        current_phase_steps = 1
-                    if current_phase_steps > longest_phase_steps:
-                        longest_phase = after_phase
-                        longest_phase_steps = current_phase_steps
-                    if before_phase != after_phase:
-                        phase_transitions.append(
+                        current_skill_steps = 1
+                    if current_skill_steps > longest_skill_steps:
+                        longest_skill = executed_skill
+                        longest_skill_steps = current_skill_steps
+                    if before_skill != after_skill:
+                        skill_transitions.append(
                             {
                                 "step": steps,
-                                "from": before_phase,
-                                "to": after_phase,
+                                "from": before_skill,
+                                "to": after_skill,
+                                "completed_internal_phase": (
+                                    before_internal_phase
+                                ),
+                                "next_internal_phase": after_internal_phase,
                             }
                         )
-                    last_phase = after_phase
+                    last_skill = executed_skill
                     if float(action[4]) > 0.5:
                         vacuum_on_steps += 1
 
@@ -191,13 +200,14 @@ def evaluate_candidate(
                     "status": status,
                     "steps": steps,
                     "error": error,
-                    "final_phase": str(
+                    "final_skill": policy.current_skill,
+                    "final_internal_phase": str(
                         policy.memory.get("phase", "<unset>")
                     ),
-                    "phase_counts": dict(phase_counts),
-                    "phase_transitions": phase_transitions[:50],
-                    "longest_phase": longest_phase,
-                    "longest_phase_steps": longest_phase_steps,
+                    "skill_counts": dict(skill_counts),
+                    "skill_transitions": skill_transitions[:50],
+                    "longest_skill": longest_skill,
+                    "longest_skill_steps": longest_skill_steps,
                     "stalled_command_steps": stalled_command_steps,
                     "max_consecutive_stalled_command_steps": (
                         max_stalled_command_steps
@@ -224,11 +234,11 @@ def evaluate_candidate(
         for episode in initially_unsolved
         if not episode["success"]
     ]
-    failure_phases = Counter(
-        episode["final_phase"] for episode in failed
+    failure_skills = Counter(
+        episode["final_skill"] for episode in failed
     )
-    longest_failure_phases = Counter(
-        episode["longest_phase"] for episode in failed
+    longest_failure_skills = Counter(
+        episode["longest_skill"] for episode in failed
     )
     return {
         "successes": successes,
@@ -244,8 +254,8 @@ def evaluate_candidate(
             sum(episode["steps"] for episode in episodes)
             / max(len(episodes), 1)
         ),
-        "failure_phase_counts": dict(failure_phases),
-        "longest_failure_phase_counts": dict(longest_failure_phases),
+        "failure_skill_counts": dict(failure_skills),
+        "longest_failure_skill_counts": dict(longest_failure_skills),
         "episodes_with_stalled_commands": sum(
             episode["stalled_command_steps"] > 0 for episode in failed
         ),
@@ -273,14 +283,28 @@ def evaluate_candidates(
     results = []
     seen_sources: set[str] = set()
     for candidate in proposal["candidates"]:
+        canonical_candidate = json.dumps(
+            {
+                "program": candidate["program"],
+                "skills": [
+                    {
+                        "name": skill["name"],
+                        "source": skill["source"],
+                    }
+                    for skill in candidate["skills"]
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         source_hash = hashlib.sha256(
-            candidate["source"].encode("utf-8")
+            canonical_candidate.encode("utf-8")
         ).hexdigest()[:16]
         if source_hash in seen_sources:
             continue
         seen_sources.add(source_hash)
         try:
-            policy_fn = compile_policy(candidate["source"])
+            skill_fns = compile_candidate(candidate)
         except PolicyValidationError as exc:
             results.append(
                 {
@@ -294,7 +318,8 @@ def evaluate_candidates(
 
         evaluation = evaluate_candidate(
             cfg=cfg,
-            policy_fn=policy_fn,
+            candidate=candidate,
+            skill_fns=skill_fns,
             seeds=seeds,
             max_steps=max_steps,
         )
@@ -328,7 +353,7 @@ def failure_summary(
     ]
     failed.sort(
         key=lambda episode: (
-            -episode["longest_phase_steps"],
+            -episode["longest_skill_steps"],
             -episode["stalled_command_steps"],
             episode["seed"],
         )
@@ -340,9 +365,10 @@ def failure_summary(
                 "seed": episode["seed"],
                 "status": episode["status"],
                 "steps": episode["steps"],
-                "final_phase": episode["final_phase"],
-                "longest_phase": episode["longest_phase"],
-                "longest_phase_steps": episode["longest_phase_steps"],
+                "final_skill": episode["final_skill"],
+                "final_internal_phase": episode["final_internal_phase"],
+                "longest_skill": episode["longest_skill"],
+                "longest_skill_steps": episode["longest_skill_steps"],
                 "stalled_command_steps": episode["stalled_command_steps"],
                 "max_consecutive_stalled_command_steps": (
                     episode["max_consecutive_stalled_command_steps"]
@@ -352,7 +378,7 @@ def failure_summary(
                 "obstruction_displacements": (
                     episode["obstruction_displacements"]
                 ),
-                "phase_transitions": episode["phase_transitions"],
+                "skill_transitions": episode["skill_transitions"],
                 "initial_state": episode["initial_state"],
                 "final_state": episode["final_state"],
                 "error": episode["error"],
@@ -365,9 +391,9 @@ def failure_summary(
         "initially_solved": result["initially_solved"],
         "initially_unsolved": result["initially_unsolved"],
         "solved_from_unsolved": result["solved_from_unsolved"],
-        "failure_phase_counts": result["failure_phase_counts"],
-        "longest_failure_phase_counts": (
-            result["longest_failure_phase_counts"]
+        "failure_skill_counts": result["failure_skill_counts"],
+        "longest_failure_skill_counts": (
+            result["longest_failure_skill_counts"]
         ),
         "episodes_with_stalled_commands": (
             result["episodes_with_stalled_commands"]

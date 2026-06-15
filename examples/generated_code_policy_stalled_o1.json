@@ -2,15 +2,17 @@
   "candidates": [
     {
       "name": "stalled_policy",
-      "symbolic_program": "WaitForever",
-      "symbols": [
+      "program": [
+        "WaitForever"
+      ],
+      "skills": [
         {
           "name": "WaitForever",
           "objective": "Remain stationary without completing the task.",
-          "termination_condition": "This intentionally broken skill never terminates."
+          "termination_condition": "This intentionally broken skill never terminates.",
+          "source": "def skill(api, memory):\n    memory['phase'] = 'WAIT_FOREVER'\n    return api.action(0.0, 0.0, vacuum=0.0), False\n"
         }
       ],
-      "source": "def policy(api, memory):\n    memory[\"phase\"] = \"WAIT_FOREVER\"\n    return api.action(0.0, 0.0, vacuum=0.0)\n",
       "rationale": "Intentionally stalled initial policy for offline repair-loop testing."
     }
   ]

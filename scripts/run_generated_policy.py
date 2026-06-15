@@ -20,7 +20,9 @@ from plastic_kinder.envs.kinder_env import KinderEnv
 from plastic_kinder.synthesis.code_policies import (
     GeneratedPolicy,
     PolicyApi,
-    compile_policy,
+    compile_candidate,
+    load_json,
+    normalize_proposal,
 )
 from plastic_kinder.utils.config import load_yaml
 
@@ -75,13 +77,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Run a generated policy while tracing its API observations, "
-            "persistent memory, phase transitions, and actions."
+            "sequential skill transitions, private skill memory, and actions."
         )
     )
     parser.add_argument(
         "--policy",
         type=Path,
-        default=Path("outputs/synthesis/generated_policy.py"),
+        default=Path("outputs/synthesis/generated_policy.json"),
     )
     parser.add_argument(
         "--config",
@@ -117,8 +119,13 @@ def main() -> None:
         parser.error("--fps must be at least 1")
 
     cfg = load_yaml(args.config)
-    source = args.policy.read_text(encoding="utf-8")
-    policy = GeneratedPolicy(compile_policy(source))
+    bundle = normalize_proposal(
+        {"candidates": [load_json(args.policy)]}
+    )["candidates"][0]
+    policy = GeneratedPolicy(
+        bundle["program"],
+        compile_candidate(bundle),
+    )
     num_obstructions = int(cfg.get("task", {}).get("num_obstructions", 1))
     target_goal_eps = float(
         cfg.get("predicates", {}).get("target_goal_eps", 0.06)
@@ -142,12 +149,18 @@ def main() -> None:
         print(f"Policy: {args.policy}")
         print(f"Environment: {cfg['env_id']}")
         print(f"Seed: {args.seed}")
-        print(f"Initial memory: {policy.memory}")
+        print(f"Program: {' ; '.join(policy.program)}")
+        print(f"Initial skill: {policy.current_skill}")
+        print(
+            "Initial skill memories:",
+            json.dumps(json_ready(policy.skill_memories)),
+        )
 
         for step in range(1, args.max_steps + 1):
             steps_taken = step
             state = env.devectorize(obs)
             api = PolicyApi(state)
+            skill_before = policy.current_skill
             before = copy.deepcopy(policy.memory)
             phase_before = before.get("phase", "<unset>")
 
@@ -159,16 +172,21 @@ def main() -> None:
 
             raw_action = policy.act(state)
             action = clip_action(raw_action, env.action_space)
+            executed_skill = policy.last_executed_skill
+            skill_after = policy.current_skill
             after = copy.deepcopy(policy.memory)
             phase_after = after.get("phase", "<unset>")
-            phase_changed = phase_before != phase_after
+            transition = (
+                skill_before != skill_after
+                or phase_before != phase_after
+            )
 
             result = env.step(action)
             obs = result.obs
             if args.visualize:
                 frames.append(frame_to_uint8(env.render()))
 
-            should_print = step % args.trace_every == 0 or phase_changed
+            should_print = step % args.trace_every == 0 or transition
             if should_print:
                 print(f"\n--- step {step} ---")
                 print(
@@ -180,7 +198,12 @@ def main() -> None:
                 )
                 print("memory before:", json.dumps(json_ready(before)))
                 print("memory after: ", json.dumps(json_ready(after)))
-                print(f"phase: {phase_before!r} -> {phase_after!r}")
+                print(f"executed skill: {executed_skill}")
+                print(f"skill: {skill_before!r} -> {skill_after!r}")
+                print(
+                    f"internal phase: {phase_before!r} -> "
+                    f"{phase_after!r}"
+                )
                 print("raw action:    ", json_ready(raw_action))
                 print("clipped action:", json_ready(action))
                 print(
@@ -214,7 +237,11 @@ def main() -> None:
     print(f"success: {success}")
     print(f"status: {status}")
     print(f"steps: {steps_taken}")
-    print(f"final memory: {json.dumps(json_ready(policy.memory))}")
+    print(f"final skill: {policy.current_skill}")
+    print(
+        "final skill memories: "
+        f"{json.dumps(json_ready(policy.skill_memories))}"
+    )
     print(f"video: {video_path}")
 
 

@@ -1,39 +1,62 @@
 {
   "candidates": [
     {
-      "name": "simple_phase_policy",
-      "symbolic_program": "ClearObstruction ; AcquireTarget ; PushTargetToGoal",
-      "symbols": [
+      "name": "simple_sequential_policy",
+      "program": [
+        "ClearObstruction",
+        "AcquireTarget",
+        "PushTargetToGoal"
+      ],
+      "skills": [
         {
           "name": "ClearObstruction",
-          "objective": "Attach to the obstruction and move it to a clear parking location.",
-          "termination_condition": "The obstruction is within tolerance of the parking location."
+          "objective": "Move the obstruction away from the goal corridor when it is nearby.",
+          "termination_condition": "The obstruction is sufficiently far from the goal.",
+          "source": "def skill(api, memory):\n    obstruction = api.obstruction_center(0)\n    goal = api.goal_center()\n    if api.distance(obstruction, goal) > 0.20:\n        return api.action(0.0, 0.0, vacuum=0.0), True\n    robot = api.robot_xy()\n    approach = (obstruction[0], obstruction[1] + api.tool_offset())\n    if api.distance(robot, approach) > 0.02:\n        return api.move_towards(approach, 0.03, vacuum=0.0), False\n    direction = -0.03 if obstruction[0] < goal[0] else 0.03\n    return api.action(direction, 0.0, vacuum=0.0), False\n"
         },
         {
           "name": "AcquireTarget",
-          "objective": "Align with the target contact point and attach the vacuum.",
-          "termination_condition": "The target attachment settling steps are complete."
+          "objective": "Reach the target top-contact pose and settle with vacuum enabled.",
+          "termination_condition": "The contact pose has been held with vacuum for five steps.",
+          "source": "def skill(api, memory):\n    robot = api.robot_xy()\n    contact = api.target_contact(overlap=0.003)\n    if api.distance(robot, contact) > 0.012:\n        return api.move_towards(contact, 0.03, vacuum=0.0), False\n    count = memory.get('count', 0) + 1\n    memory['count'] = count\n    return api.action(0.0, 0.0, vacuum=1.0), count >= 5\n"
         },
         {
           "name": "PushTargetToGoal",
-          "objective": "Move the attached target toward the goal.",
-          "termination_condition": "The environment reports that the target is at the goal."
+          "objective": "Move the target toward the center of the goal while maintaining vacuum.",
+          "termination_condition": "The target center is inside the goal bounds.",
+          "source": "def inside(point, bounds, margin):\n    x, y = point\n    left, right, bottom, top = bounds\n    return left + margin <= x <= right - margin and bottom + margin <= y <= top - margin\n\ndef skill(api, memory):\n    target = api.target_center()\n    goal_bounds = api.goal_bounds()\n    if inside(target, goal_bounds, 0.005):\n        return api.action(0.0, 0.0, vacuum=0.0), True\n    return api.move_towards(api.goal_center(), 0.035, vacuum=1.0), False\n"
         }
       ],
-      "source": "def go(api, destination, vacuum):\n    return api.move_towards(destination, 0.03, vacuum=vacuum)\n\ndef policy(api, memory):\n    phase = memory.get(\"phase\", \"clear_align\")\n    robot = api.robot_xy()\n    obstruction = api.obstruction_center(0)\n    obstruction_top = api.obstruction_top_y(0)\n    contact_y = obstruction_top + api.tool_offset() - 0.003\n\n    if phase == \"clear_align\":\n        destination = (obstruction[0], max(robot[1], contact_y + 0.15))\n        if abs(robot[0] - obstruction[0]) < 0.02:\n            memory[\"phase\"] = \"clear_descend\"\n            return api.action(0.0, 0.0, vacuum=0.0)\n        return go(api, destination, 0.0)\n\n    if phase == \"clear_descend\":\n        destination = (obstruction[0], contact_y)\n        if api.distance(robot, destination) < 0.01:\n            memory[\"phase\"] = \"clear_attach\"\n            memory[\"count\"] = 0\n            return api.action(0.0, 0.0, vacuum=1.0)\n        return go(api, destination, 0.0)\n\n    if phase == \"clear_attach\":\n        count = memory.get(\"count\", 0) + 1\n        memory[\"count\"] = count\n        if count >= 5:\n            memory[\"phase\"] = \"clear_drag\"\n            memory[\"drag_x\"] = robot[0] + 1.30 - obstruction[0]\n            memory[\"drag_y\"] = robot[1] + 0.60 - obstruction[1]\n        return api.action(0.0, 0.0, vacuum=1.0)\n\n    if phase == \"clear_drag\":\n        destination = (memory.get(\"drag_x\", robot[0]), memory.get(\"drag_y\", robot[1]))\n        if api.distance(obstruction, (1.30, 0.60)) < 0.05:\n            memory[\"phase\"] = \"target_align\"\n            return api.action(0.0, 0.0, vacuum=0.0)\n        return go(api, destination, 1.0)\n\n    target_contact = api.target_contact(0.003)\n    if phase == \"target_align\":\n        destination = (target_contact[0], max(robot[1], target_contact[1] + 0.15))\n        if abs(robot[0] - target_contact[0]) < 0.02:\n            memory[\"phase\"] = \"target_descend\"\n            return api.action(0.0, 0.0, vacuum=0.0)\n        return go(api, destination, 0.0)\n\n    if phase == \"target_descend\":\n        if api.distance(robot, target_contact) < 0.01:\n            memory[\"phase\"] = \"target_attach\"\n            memory[\"count\"] = 0\n            return api.action(0.0, 0.0, vacuum=1.0)\n        return go(api, target_contact, 0.0)\n\n    if phase == \"target_attach\":\n        count = memory.get(\"count\", 0) + 1\n        memory[\"count\"] = count\n        if count >= 5:\n            memory[\"phase\"] = \"push\"\n        return api.action(0.0, 0.0, vacuum=1.0)\n\n    goal = api.goal_center()\n    target = api.target_center()\n    return api.action(0.035 if goal[0] > target[0] else -0.035, 0.0, vacuum=1.0)\n",
-      "rationale": "Defines its own clear, contact, attach, and push phases using only the low-level API."
+      "rationale": "A minimal three-skill sequential policy using only the low-level API."
+    },
+    {
+      "name": "direct_transport_policy",
+      "program": [
+        "TransportTargetToGoal"
+      ],
+      "skills": [
+        {
+          "name": "TransportTargetToGoal",
+          "objective": "Move directly toward the goal while maintaining vacuum.",
+          "termination_condition": "The target center lies inside the goal bounds.",
+          "source": "def inside(point, bounds, margin):\n    x, y = point\n    left, right, bottom, top = bounds\n    return left + margin <= x <= right - margin and bottom + margin <= y <= top - margin\n\ndef skill(api, memory):\n    if inside(api.target_center(), api.goal_bounds(), 0.005):\n        return api.action(0.0, 0.0, vacuum=0.0), True\n    return api.move_towards(api.goal_center(), 0.03, vacuum=1.0), False\n"
+        }
+      ],
+      "rationale": "A deliberately simple alternative for candidate ranking and multi-lineage testing."
     },
     {
       "name": "unsafe_import",
-      "symbolic_program": "UnsafeNoOp",
-      "symbols": [
+      "program": [
+        "UnsafeNoOp"
+      ],
+      "skills": [
         {
           "name": "UnsafeNoOp",
           "objective": "Demonstrate rejection of imported code.",
-          "termination_condition": "The validator rejects the candidate."
+          "termination_condition": "The validator rejects the candidate.",
+          "source": "import os\n\ndef skill(api, memory):\n    return api.action(0.0, 0.0), True\n"
         }
       ],
-      "source": "import os\n\ndef policy(api, memory):\n    return api.action(0.0, 0.0)\n",
       "rationale": "Intentionally invalid candidate for validator testing."
     }
   ]
