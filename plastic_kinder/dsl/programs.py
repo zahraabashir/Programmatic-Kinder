@@ -125,9 +125,17 @@ def make_move_to_push_block(
     controller: Any | None = None,
     name: str = "MoveToPushScripted",
     obstruction_count: int = 1,
+    require_clear_precondition: bool = True,
 ) -> SkillBlock:
     pred_cfg = cfg.get("predicates", {})
     move_cfg = cfg.get("skills", {}).get("move_to_push_pose", {})
+    clear_precondition = None
+    if require_clear_precondition:
+        clear_precondition = lambda s: all_obstructions_clear(
+            s,
+            count=obstruction_count,
+            margin=pred_cfg.get("corridor_margin", 0.10),
+        )
     if controller is None:
         controller = MoveToPushPoseController(
             speed=move_cfg.get("speed", 0.04),
@@ -148,11 +156,7 @@ def make_move_to_push_block(
             suction_overlap=move_cfg.get("suction_overlap", 0.003),
         ),
         max_steps=move_cfg.get("max_steps", 80),
-        precondition=lambda s: all_obstructions_clear(
-            s,
-            count=obstruction_count,
-            margin=pred_cfg.get("corridor_margin", 0.10),
-        ),
+        precondition=clear_precondition,
     )
 
 
@@ -160,6 +164,7 @@ def make_push_target_to_goal_block(
     cfg: dict[str, Any],
     *,
     obstruction_count: int = 1,
+    require_clear_precondition: bool = True,
 ) -> SkillBlock:
     pred_cfg = cfg.get("predicates", {})
     skill_cfg = cfg.get("skills", {})
@@ -175,16 +180,21 @@ def make_push_target_to_goal_block(
             s, eps=pred_cfg.get("target_goal_eps", 0.06)
         ),
         max_steps=push_cfg.get("max_steps", 150),
-        precondition=lambda s: all_obstructions_clear(
-            s,
-            count=obstruction_count,
-            margin=pred_cfg.get("corridor_margin", 0.10),
-        )
-        and target_ready_to_push(
-            s,
-            align_eps=move_cfg.get("align_eps", 0.02),
-            contact_eps=move_cfg.get("contact_eps", 0.003),
-            suction_overlap=move_cfg.get("suction_overlap", 0.003),
+        precondition=lambda s: (
+            (
+                not require_clear_precondition
+                or all_obstructions_clear(
+                    s,
+                    count=obstruction_count,
+                    margin=pred_cfg.get("corridor_margin", 0.10),
+                )
+            )
+            and target_ready_to_push(
+                s,
+                align_eps=move_cfg.get("align_eps", 0.02),
+                contact_eps=move_cfg.get("contact_eps", 0.003),
+                suction_overlap=move_cfg.get("suction_overlap", 0.003),
+            )
         ),
     )
 
@@ -325,4 +335,79 @@ def make_obstruction2d_neural_move_program(
             ),
         ],
         name="Obstruction2D_neural_move",
+    )
+
+
+def make_obstruction2d_neural_clear_program(
+    cfg: dict[str, Any],
+    controller: Any,
+) -> Seq:
+    """Use a learned clear skill and judge its placement by suffix success."""
+    obstruction_count = obstruction_count_from_config(cfg)
+    if obstruction_count != 1:
+        raise ValueError(
+            "ClearObstructionNeural currently supports exactly one obstruction"
+        )
+    clear_cfg = cfg.get("skills", {}).get("clear_obstruction", {})
+    return Seq(
+        blocks=[
+            SkillBlock(
+                name="ClearObstructionNeural",
+                controller=controller,
+                success_predicate=lambda _state: bool(controller.finished),
+                initial_success_predicate=lambda _state: False,
+                max_steps=clear_cfg.get("max_steps", 150),
+            ),
+            make_move_to_push_block(
+                cfg,
+                obstruction_count=obstruction_count,
+                require_clear_precondition=False,
+            ),
+            make_push_target_to_goal_block(
+                cfg,
+                obstruction_count=obstruction_count,
+                require_clear_precondition=False,
+            ),
+        ],
+        name="Obstruction2D_neural_clear",
+    )
+
+
+def make_obstruction2d_neural_clear_move_program(
+    cfg: dict[str, Any],
+    clear_controller: Any,
+    move_controller: Any,
+) -> Seq:
+    """Compose learned clear and move leaves with the scripted push suffix."""
+    obstruction_count = obstruction_count_from_config(cfg)
+    if obstruction_count != 1:
+        raise ValueError(
+            "The combined O1 neural program supports exactly one obstruction"
+        )
+    clear_cfg = cfg.get("skills", {}).get("clear_obstruction", {})
+    return Seq(
+        blocks=[
+            SkillBlock(
+                name="ClearObstructionNeural",
+                controller=clear_controller,
+                success_predicate=lambda _state: bool(
+                    clear_controller.finished
+                ),
+                initial_success_predicate=lambda _state: False,
+                max_steps=clear_cfg.get("max_steps", 150),
+            ),
+            make_move_to_push_block(
+                cfg,
+                controller=move_controller,
+                name="MoveToPushNeural",
+                obstruction_count=obstruction_count,
+                require_clear_precondition=False,
+            ),
+            make_push_target_to_goal_block(
+                cfg,
+                obstruction_count=obstruction_count,
+                require_clear_precondition=False,
+            ),
+        ],
+        name="Obstruction2D_neural_clear_move",
     )

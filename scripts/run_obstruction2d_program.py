@@ -14,6 +14,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from plastic_kinder.dsl.programs import (
+    make_obstruction2d_neural_clear_move_program,
+    make_obstruction2d_neural_clear_program,
     make_obstruction2d_neural_move_program,
     make_obstruction2d_scripted_program,
 )
@@ -99,7 +101,13 @@ def main() -> None:
     parser.add_argument("--fps", type=int, default=20)
     parser.add_argument(
         "--program",
-        choices=["scripted", "neural-move", "grammar"],
+        choices=[
+            "scripted",
+            "neural-clear",
+            "neural-move",
+            "neural-clear-move",
+            "grammar",
+        ],
         default="scripted",
     )
     parser.add_argument(
@@ -112,7 +120,7 @@ def main() -> None:
     parser.add_argument(
         "--policy",
         type=Path,
-        help="Policy .zip file required by --program neural-move.",
+        help="Policy .zip file required by a neural program.",
     )
     parser.add_argument(
         "--policy-algorithm",
@@ -120,13 +128,78 @@ def main() -> None:
         default="ppo",
         help="Algorithm used to train --policy.",
     )
+    parser.add_argument(
+        "--clear-vacuum-control",
+        choices=["auto", "hybrid", "neural"],
+        default="auto",
+        help=(
+            "Vacuum mode for --program neural-clear. auto infers it from "
+            "the checkpoint action dimension."
+        ),
+    )
+    parser.add_argument(
+        "--clear-policy",
+        type=Path,
+        help="ClearObstruction checkpoint for --program neural-clear-move.",
+    )
+    parser.add_argument(
+        "--move-policy",
+        type=Path,
+        help="MoveToPush checkpoint for --program neural-clear-move.",
+    )
+    parser.add_argument(
+        "--clear-policy-algorithm",
+        choices=["ppo", "sac"],
+        default="sac",
+    )
+    parser.add_argument(
+        "--move-policy-algorithm",
+        choices=["ppo", "sac"],
+        default="sac",
+    )
     args = parser.parse_args()
 
     cfg = load_yaml(args.config)
     env_id = cfg.get("env_id", "kinder/Obstruction2D-o1-v0")
     seeds = make_seeds(cfg, args.split, args.num_episodes)
 
-    if args.program == "grammar":
+    if args.program == "neural-clear-move":
+        if args.clear_policy is None:
+            parser.error(
+                "--clear-policy is required by --program neural-clear-move"
+            )
+        if args.move_policy is None:
+            parser.error(
+                "--move-policy is required by --program neural-clear-move"
+            )
+        from plastic_kinder.policies.clear_obstruction import (
+            load_clear_obstruction_controller,
+        )
+        from plastic_kinder.policies.move_to_target import (
+            load_move_to_target_controller,
+        )
+
+        clear_controller = load_clear_obstruction_controller(
+            args.clear_policy,
+            cfg,
+            algorithm=args.clear_policy_algorithm,
+            vacuum_control=(
+                None
+                if args.clear_vacuum_control == "auto"
+                else args.clear_vacuum_control
+            ),
+        )
+        move_controller = load_move_to_target_controller(
+            args.move_policy,
+            cfg,
+            algorithm=args.move_policy_algorithm,
+        )
+        program = make_obstruction2d_neural_clear_move_program(
+            cfg,
+            clear_controller,
+            move_controller,
+        )
+    elif args.program == "grammar":
         if args.primitive_sequence is None:
             parser.error(
                 "--primitive-sequence is required by --program grammar"
@@ -159,6 +232,24 @@ def main() -> None:
             algorithm=args.policy_algorithm,
         )
         program = make_obstruction2d_neural_move_program(cfg, controller)
+    elif args.program == "neural-clear":
+        if args.policy is None:
+            parser.error("--policy is required by --program neural-clear")
+        from plastic_kinder.policies.clear_obstruction import (
+            load_clear_obstruction_controller,
+        )
+
+        controller = load_clear_obstruction_controller(
+            args.policy,
+            cfg,
+            algorithm=args.policy_algorithm,
+            vacuum_control=(
+                None
+                if args.clear_vacuum_control == "auto"
+                else args.clear_vacuum_control
+            ),
+        )
+        program = make_obstruction2d_neural_clear_program(cfg, controller)
     else:
         program = make_obstruction2d_scripted_program(cfg)
     base_env = KinderEnv(env_id, render_mode="rgb_array" if args.visualize else None)
