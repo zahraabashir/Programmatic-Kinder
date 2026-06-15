@@ -28,7 +28,7 @@ from plastic_kinder.envs.state_utils import (
 
 
 CACHE_VERSION = 1
-PROMPT_VERSION = 3
+PROMPT_VERSION = 4
 MAX_SOURCE_CHARS = 20_000
 MAX_FUNCTIONS = 20
 
@@ -188,7 +188,69 @@ to least likely to solve the task. For each candidate include:
   has a name, objective, and termination_condition.
 - Python source implementing the same symbolic structure through
   policy(api, memory). Phase names should clearly correspond to the symbols.
+- The source field must contain raw Python beginning with def policy(...) or a
+  helper definition. Do not wrap it in Markdown ```python fences and do not
+  include explanatory prose inside the source field.
 - A brief rationale.
+"""
+    return system_prompt, user_prompt
+
+
+def build_repair_prompts(
+    *,
+    task_description: str,
+    num_obstructions: int,
+    candidate: dict[str, Any],
+    diagnostics: dict[str, Any],
+    num_candidates: int,
+    iteration: int,
+) -> tuple[str, str]:
+    system_prompt = (
+        "You repair symbolic robot policy code using empirical rollout "
+        "feedback. Keep the perception and control API exactly fixed. You may "
+        "change the symbolic program, phase machine, geometry, thresholds, "
+        "and helper functions, but you may not invent new api methods or rely "
+        "on capabilities outside the documented interface."
+    )
+    user_prompt = f"""Task:
+{task_description}
+
+This is repair iteration {iteration}.
+
+Fixed low-level API (it cannot be extended during repair):
+{low_level_api_description(num_obstructions)}
+Previous symbolic program:
+{candidate["symbolic_program"]}
+
+Previous symbol definitions:
+{json.dumps(candidate["symbols"], indent=2)}
+
+Previous executable policy:
+```python
+{candidate["source"]}
+```
+
+Evaluation feedback from a fixed synthesis seed set:
+{json.dumps(diagnostics, indent=2)}
+
+Repair requirements:
+- Diagnose the observed failures before changing the code.
+- Use only the fixed documented API. Do not propose or call new API methods,
+  learned policies, planners, external libraries, or supplied task primitives.
+- Preserve useful parts of the previous policy, but revise any symbolic skill,
+  transition, geometry, threshold, or action logic implicated by feedback.
+- A vacuum command is not proof that an object is attached; use observable
+  motion and persistent state carefully.
+- Robot coordinates describe the robot base. Use api.target_contact() and
+  api.tool_offset()/api.obstruction_top_y() when reasoning about top contact.
+- Avoid transitions that depend on reaching collision-infeasible points.
+- Return up to {num_candidates} repaired alternatives.
+- Each alternative must include name, symbolic_program, symbols, source, and
+  rationale, using the same response format as initial synthesis.
+- The source field must be raw Python only. Do not wrap it in Markdown
+  ```python fences or place commentary outside Python comments.
+- The Python source must define policy(api, memory) and return one 5D action
+  on every path.
 """
     return system_prompt, user_prompt
 
@@ -218,6 +280,10 @@ def cache_path(cache_dir: Path, key: str) -> Path:
     return cache_dir / f"code-policy-{key}.json"
 
 
+def repair_cache_path(cache_dir: Path, key: str) -> Path:
+    return cache_dir / f"code-policy-repair-{key}.json"
+
+
 def load_json(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -228,6 +294,30 @@ def load_json(path: Path) -> dict[str, Any]:
 def save_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def normalize_python_source(source: str) -> str:
+    """Return raw Python, accepting one optional Markdown code fence."""
+    stripped = source.strip()
+    if not stripped.startswith("```"):
+        return stripped + "\n"
+
+    lines = stripped.splitlines()
+    if len(lines) < 3:
+        raise ValueError("Fenced source must contain a Python code block")
+    opening = lines[0].strip().lower()
+    if opening not in {"```", "```python", "```py"}:
+        raise ValueError(
+            "Source code fence must be ```python, ```py, or ```"
+        )
+    if lines[-1].strip() != "```":
+        raise ValueError("Source code fence is missing its closing ```")
+    body = "\n".join(lines[1:-1]).strip()
+    if not body:
+        raise ValueError("Source code block is empty")
+    if "```" in body:
+        raise ValueError("Source must contain exactly one code block")
+    return body + "\n"
 
 
 def _symbol_name(phase: str) -> str:
@@ -336,7 +426,7 @@ def normalize_proposal(data: dict[str, Any]) -> dict[str, Any]:
                 "symbolic_program": symbolic_program.strip(),
                 "symbols": normalized_symbols,
                 "symbolic_program_source": symbolic_source,
-                "source": source.strip() + "\n",
+                "source": normalize_python_source(source),
                 "rationale": rationale,
             }
         )
