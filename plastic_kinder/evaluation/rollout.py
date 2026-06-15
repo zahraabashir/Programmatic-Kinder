@@ -1,81 +1,73 @@
 from __future__ import annotations
 
-from statistics import mean
+from dataclasses import dataclass
+from typing import Any
 
+from plastic_kinder.dsl.core import ProgramTrace, Seq
 from plastic_kinder.envs.kinder_env import KinderEnv
-from plastic_kinder.evaluation.metrics import EpisodeResult, EvaluationResult
-from plastic_kinder.policies.base import Policy
 
 
-def _infer_success(info: dict, reward: float, terminated: bool) -> bool:
-    """Best-effort success inference.
-
-    We will update this after inspecting KinDER info fields.
-    """
-    if "success" in info:
-        return bool(info["success"])
-    if "is_success" in info:
-        return bool(info["is_success"])
-    return terminated and reward > 0.0
+@dataclass
+class EpisodeResult:
+    seed: int
+    success: bool
+    status: str
+    total_steps: int
+    total_env_reward: float
+    trace: ProgramTrace
 
 
 def run_episode(
     env: KinderEnv,
-    policy: Policy,
+    program: Seq,
+    *,
     seed: int,
-    max_steps: int,
+    record_steps: bool = False,
 ) -> EpisodeResult:
-    obs, _ = env.reset(seed=seed)
-    policy.reset()
-
-    total_reward = 0.0
-    terminated = False
-    truncated = False
-    last_info: dict = {}
-
-    for t in range(max_steps):
-        action = policy.act(obs, env)
-        step_result = env.step(action)
-
-        obs = step_result.obs
-        total_reward += step_result.reward
-        terminated = step_result.terminated
-        truncated = step_result.truncated
-        last_info = step_result.info
-
-        if terminated or truncated:
-            return EpisodeResult(
-                total_reward=total_reward,
-                length=t + 1,
-                success=_infer_success(last_info, step_result.reward, terminated),
-                terminated=terminated,
-                truncated=truncated,
-            )
-
+    obs, _info = env.reset(seed=seed)
+    _final_obs, trace = program.run(env, obs, record_steps=record_steps)
     return EpisodeResult(
-        total_reward=total_reward,
-        length=max_steps,
-        success=False,
-        terminated=terminated,
-        truncated=True,
+        seed=seed,
+        success=trace.success,
+        status=trace.status,
+        total_steps=trace.total_steps,
+        total_env_reward=trace.total_env_reward,
+        trace=trace,
     )
 
 
-def evaluate_policy(
-    env: KinderEnv,
-    policy: Policy,
-    num_episodes: int,
-    max_steps: int,
-    seed: int,
-) -> EvaluationResult:
-    episodes = tuple(
-        run_episode(env=env, policy=policy, seed=seed + i, max_steps=max_steps)
-        for i in range(num_episodes)
-    )
+def evaluate_program(
+    env_id: str,
+    program: Seq,
+    seeds: list[int],
+    *,
+    render_mode: str | None = None,
+    record_steps: bool = False,
+) -> dict[str, Any]:
+    env = KinderEnv(env_id, render_mode=render_mode)
+    results: list[EpisodeResult] = []
+    try:
+        for seed in seeds:
+            results.append(run_episode(env, program, seed=seed, record_steps=record_steps))
+    finally:
+        env.close()
 
-    return EvaluationResult(
-        mean_reward=mean(ep.total_reward for ep in episodes),
-        success_rate=mean(float(ep.success) for ep in episodes),
-        mean_length=mean(ep.length for ep in episodes),
-        episodes=episodes,
-    )
+    success_rate = sum(r.success for r in results) / max(len(results), 1)
+    avg_steps = sum(r.total_steps for r in results) / max(len(results), 1)
+    return {
+        "env_id": env_id,
+        "num_episodes": len(results),
+        "success_rate": success_rate,
+        "avg_steps": avg_steps,
+        "results": [
+            {
+                "seed": r.seed,
+                "success": r.success,
+                "status": r.status,
+                "total_steps": r.total_steps,
+                "total_env_reward": r.total_env_reward,
+                "trace": r.trace.summary(),
+            }
+            for r in results
+        ],
+    }

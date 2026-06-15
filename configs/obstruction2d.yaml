@@ -1,0 +1,76 @@
+env_id: kinder/Obstruction2D-o2-v0
+
+seeds:
+  train_start: 0
+  train_count: 1000
+  val_start: 10000
+  val_count: 200
+  test_start: 20000
+  test_count: 500
+
+search:
+  max_program_length: 3
+
+predicates:
+  target_goal_eps: 0.06
+  corridor_margin: 0.2
+
+skills:
+  clear_obstruction:
+    max_steps: 150
+    speed: 0.03
+    align_eps: 0.02
+    contact_eps: 0.003
+    suction_overlap: 0.003
+    approach_clearance: 0.15
+    parking_x: 1.30
+    parking_y: 0.60
+    parking_eps: 0.05
+    attach_steps: 5
+    release_steps: 5
+    darm: 0.0
+
+  move_to_push_pose:
+    max_steps: 80
+    speed: 0.04
+    neural_contact_servo_radius: 0.08
+    align_eps: 0.02
+    contact_eps: 0.003
+    suction_overlap: 0.003
+    approach_clearance: 0.15
+    attach_steps: 5
+    darm: 0.0
+
+  push_target_to_goal:
+    max_steps: 150
+    speed: 0.035
+    vacuum: 1.0
+
+neural:
+  output_mode: xy
+  fixed_dtheta: 0.0
+  fixed_darm: 0.0
+  fixed_vacuum: 1.0
+
+training:
+  move_to_target_contact:
+    total_timesteps: 100000
+    learning_rate: 0.0003
+    hidden_sizes: [64, 64]
+    gamma: 0.99
+    ppo:
+      n_steps: 512
+      batch_size: 64
+    sac:
+      buffer_size: 200000
+      learning_starts: 1000
+      batch_size: 256
+      tau: 0.005
+      train_freq: 1
+      gradient_steps: 1
+      ent_coef: auto
+    # Completion-only reward: detours and longer successful paths are not penalized.
+    success_reward: 1.0
+    progress_reward_scale: 0.0
+    step_penalty: 0.0
+    stuck_penalty: 0.0
