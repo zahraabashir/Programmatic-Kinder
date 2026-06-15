@@ -16,6 +16,9 @@ dependencies = [
 rl = [
     "stable-baselines3>=2.7,<3",
 ]
+llm = [
+    "openai>=2,<3",
+]
 
 [tool.setuptools.packages.find]
 include = ["plastic_kinder*"]
