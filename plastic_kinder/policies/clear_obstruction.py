@@ -598,9 +598,10 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
             next_state,
             eps=self.cfg.get("predicates", {}).get("target_goal_eps", 0.06),
         )
-        env_done = result.terminated or result.truncated
-        terminated = bool(success or env_done)
-        truncated = bool(not terminated and self._steps >= self.max_steps)
+        env_terminated = bool(result.terminated)
+        env_truncated = bool(result.truncated)
+        terminated = bool(success or env_terminated)
+        truncated = bool(env_truncated or (not terminated and self._steps >= self.max_steps))
         reward = self.success_reward if success else 0.0
         info = {
             "seed": self._episode_seed,

@@ -14,9 +14,7 @@ from plastic_kinder.envs.state_utils import (
     robot_xy,
     target_block_center_xy,
     target_block_top_y,
-    target_block_xy,
     target_surface_center_xy,
-    target_surface_xy,
 )
 
 
