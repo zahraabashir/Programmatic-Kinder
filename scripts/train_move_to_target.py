@@ -12,9 +12,6 @@ from plastic_kinder.policies.move_to_target import (
     MoveToTargetContactEnv,
     REWARD_MODES,
 )
-from plastic_kinder.policies.obstacle_encoder import (
-    PermutationInvariantObstacleExtractor,
-)
 from plastic_kinder.utils.config import load_yaml
 
 
@@ -74,10 +71,9 @@ def main() -> None:
         else int(train_cfg.get("total_timesteps", 100_000))
     )
     algorithm_cfg = train_cfg.get(args.algorithm, {})
-    encoder_cfg = train_cfg.get("obstacle_encoder", {})
     observation_encoding = (
         args.observation_encoding
-        or str(train_cfg.get("observation_encoding", "object"))
+        or str(train_cfg.get("observation_encoding", "flat"))
     )
     max_obstructions = (
         args.max_obstructions
@@ -89,7 +85,8 @@ def main() -> None:
         or str(train_cfg.get("reward_mode", "local"))
     )
     output = args.output or Path(
-        f"outputs/policies/move_to_target_{reward_mode}_{args.algorithm}"
+        f"outputs/policies/move_to_target_"
+        f"{observation_encoding}_{reward_mode}_{args.algorithm}"
     )
 
     env = Monitor(
@@ -108,6 +105,11 @@ def main() -> None:
         }
         policy_name = "MlpPolicy"
         if observation_encoding == "object":
+            from plastic_kinder.policies.obstacle_encoder import (
+                PermutationInvariantObstacleExtractor,
+            )
+
+            encoder_cfg = train_cfg.get("obstacle_encoder", {})
             policy_name = "MultiInputPolicy"
             policy_kwargs.update(
                 {

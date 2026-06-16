@@ -15,11 +15,9 @@ from plastic_kinder.dsl.programs import (
     obstruction_count_from_config,
 )
 from plastic_kinder.envs.kinder_env import KinderEnv
-from plastic_kinder.policies.obstacle_encoder import (
-    variable_obstacle_observation,
-    variable_obstacle_space,
-)
 from plastic_kinder.envs.state_utils import (
+    get_objects_by_type,
+    object_bounds,
     obstruction_bounds,
     robot_downward_tool_offset,
     robot_vacuum,
@@ -32,6 +30,8 @@ from plastic_kinder.envs.state_utils import (
 
 FEATURE_DIM = 13
 REWARD_MODES = {"local", "suffix_task"}
+GLOBAL_FEATURE_DIM = 9
+OBSTRUCTION_FEATURE_DIM = 5
 
 
 def target_contact_xy(state: Any, suction_overlap: float) -> tuple[float, float]:
@@ -48,32 +48,85 @@ def move_to_target_features(
     state: Any,
     *,
     suction_overlap: float,
+    max_obstructions: int = 1,
 ) -> np.ndarray:
-    """Compact object-centric state for target-contact navigation."""
+    """Flat vector state for target-contact navigation.
+
+    The O1 shape is kept backward compatible at 13D. For O2+ the vector is:
+    9 global features + max_obstructions * [l, r, b, t, present].
+    """
     robot_x, robot_y = robot_xy(state)
     target_x, target_y = target_block_center_xy(state)
     contact_x, contact_y = target_contact_xy(state, suction_overlap)
-    obs_left, obs_right, obs_bottom, obs_top = obstruction_bounds(state)
     goal_x, goal_y = target_surface_center_xy(state)
+
+    global_features = [
+        contact_x - robot_x,
+        contact_y - robot_y,
+        robot_x,
+        robot_y,
+        target_x,
+        target_y,
+        goal_x - target_x,
+        goal_y - target_y,
+        robot_vacuum(state),
+    ]
+
+    if max_obstructions == 1:
+        obs_left, obs_right, obs_bottom, obs_top = obstruction_bounds(state)
+        return np.asarray(
+            [
+                *global_features[:6],
+                obs_left - robot_x,
+                obs_right - robot_x,
+                obs_bottom - robot_y,
+                obs_top - robot_y,
+                *global_features[6:],
+            ],
+            dtype=np.float32,
+        )
+
+    obstructions = get_objects_by_type(state, "obstruction")
+    if not obstructions:
+        obstructions = get_objects_by_type(state, "rectangle")
+    if len(obstructions) > max_obstructions:
+        raise ValueError(
+            f"State has {len(obstructions)} obstructions, but the policy "
+            f"supports at most {max_obstructions}"
+        )
+
+    obstacle_features: list[float] = []
+    for index in range(max_obstructions):
+        if index < len(obstructions):
+            left, right, bottom, top = object_bounds(
+                state,
+                obstructions[index],
+            )
+            obstacle_features.extend(
+                [
+                    left - robot_x,
+                    right - robot_x,
+                    bottom - robot_y,
+                    top - robot_y,
+                    1.0,
+                ]
+            )
+        else:
+            obstacle_features.extend([0.0, 0.0, 0.0, 0.0, 0.0])
 
     return np.asarray(
         [
-            contact_x - robot_x,
-            contact_y - robot_y,
-            robot_x,
-            robot_y,
-            target_x,
-            target_y,
-            obs_left - robot_x,
-            obs_right - robot_x,
-            obs_bottom - robot_y,
-            obs_top - robot_y,
-            goal_x - target_x,
-            goal_y - target_y,
-            robot_vacuum(state),
+            *global_features,
+            *obstacle_features,
         ],
         dtype=np.float32,
     )
+
+
+def flat_feature_dim(max_obstructions: int) -> int:
+    if max_obstructions == 1:
+        return FEATURE_DIM
+    return GLOBAL_FEATURE_DIM + max_obstructions * OBSTRUCTION_FEATURE_DIM
 
 
 def move_to_target_object_observation(
@@ -82,6 +135,10 @@ def move_to_target_object_observation(
     suction_overlap: float,
     max_obstructions: int,
 ) -> dict[str, np.ndarray]:
+    from plastic_kinder.policies.obstacle_encoder import (
+        variable_obstacle_observation,
+    )
+
     return variable_obstacle_observation(
         state,
         contact_xy=target_contact_xy(state, suction_overlap),
@@ -156,6 +213,7 @@ class MoveToTargetContactNeuralController:
             features = move_to_target_features(
                 state,
                 suction_overlap=self.suction_overlap,
+                max_obstructions=self.max_obstructions,
             )
         normalized_action, _state = self.model.predict(
             features,
@@ -201,7 +259,20 @@ def load_move_to_target_controller(
         )
     else:
         observation_encoding = "flat"
-        max_obstructions = 1
+        feature_dim = int(model.observation_space.shape[0])
+        if feature_dim == FEATURE_DIM:
+            max_obstructions = 1
+        else:
+            extra = feature_dim - GLOBAL_FEATURE_DIM
+            if (
+                extra <= 0
+                or extra % OBSTRUCTION_FEATURE_DIM != 0
+            ):
+                raise ValueError(
+                    "Cannot infer max_obstructions from flat policy "
+                    f"observation shape {model.observation_space.shape}"
+                )
+            max_obstructions = extra // OBSTRUCTION_FEATURE_DIM
     return MoveToTargetContactNeuralController(
         model=model,
         speed=move_cfg.get("speed", 0.04),
@@ -284,18 +355,18 @@ class MoveToTargetContactEnv(gym.Env[Any, np.ndarray]):
         self.stuck_penalty = float(train_cfg.get("stuck_penalty", 0.05))
 
         if observation_encoding == "object":
+            from plastic_kinder.policies.obstacle_encoder import (
+                variable_obstacle_space,
+            )
+
             self.observation_space = variable_obstacle_space(
                 self.max_obstructions
             )
         elif observation_encoding == "flat":
-            if self.obstruction_count != 1:
-                raise ValueError(
-                    "Flat observation encoding supports exactly one obstruction"
-                )
             self.observation_space = gym.spaces.Box(
                 low=-np.inf,
                 high=np.inf,
-                shape=(FEATURE_DIM,),
+                shape=(flat_feature_dim(self.max_obstructions),),
                 dtype=np.float32,
             )
         else:
@@ -323,6 +394,7 @@ class MoveToTargetContactEnv(gym.Env[Any, np.ndarray]):
         return move_to_target_features(
             state,
             suction_overlap=self.suction_overlap,
+            max_obstructions=self.max_obstructions,
         )
 
     def _distance_to_contact(self, state: Any) -> float:

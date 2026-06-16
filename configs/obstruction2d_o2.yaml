@@ -54,14 +54,11 @@ training:
   move_to_target_contact:
     total_timesteps: 100000
     reward_mode: local
-    observation_encoding: object
-    max_obstructions: 4
+    observation_encoding: flat
+    max_obstructions: 2
     learning_rate: 0.0003
     hidden_sizes: [64, 64]
     gamma: 0.99
-    obstacle_encoder:
-      global_embedding_dim: 32
-      obstacle_embedding_dim: 32
     ppo:
       n_steps: 512
       batch_size: 64
