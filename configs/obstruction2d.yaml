@@ -55,6 +55,7 @@ neural:
 training:
   move_to_target_contact:
     total_timesteps: 100000
+    reward_mode: local
     learning_rate: 0.0003
     hidden_sizes: [64, 64]
     gamma: 0.99

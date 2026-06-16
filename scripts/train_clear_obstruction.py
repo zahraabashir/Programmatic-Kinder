@@ -9,13 +9,14 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from plastic_kinder.policies.clear_obstruction import ClearObstructionEnv
+from plastic_kinder.policies.clear_obstruction import REWARD_MODES
 from plastic_kinder.utils.config import load_yaml
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Train ClearObstructionNeural using only downstream task success."
+            "Train ClearObstructionNeural with local or downstream reward."
         )
     )
     parser.add_argument(
@@ -32,6 +33,15 @@ def main() -> None:
         help=(
             "hybrid scripts attach/release; neural learns vacuum and uses "
             "a 4D [dx, dy, vacuum, stop] action"
+        ),
+    )
+    parser.add_argument(
+        "--reward-mode",
+        choices=sorted(REWARD_MODES),
+        default=None,
+        help=(
+            "local rewards obstruction_clear && vacuum_off; suffix_task runs "
+            "MoveToPush + PushTargetToGoal and rewards final task success"
         ),
     )
     parser.add_argument("--output", type=Path, default=None)
@@ -55,15 +65,22 @@ def main() -> None:
         args.vacuum_control
         or str(train_cfg.get("vacuum_control", "hybrid"))
     )
+    reward_mode = (
+        args.reward_mode
+        or str(train_cfg.get("reward_mode", "suffix_task"))
+    )
     algorithm_cfg = train_cfg.get(args.algorithm, {})
     total_timesteps = (
         args.total_timesteps
         if args.total_timesteps is not None
         else int(train_cfg.get("total_timesteps", 500_000))
     )
-    default_name = f"clear_obstruction_o1_{args.algorithm}"
+    default_name = f"clear_obstruction_o1_{reward_mode}_{args.algorithm}"
     if vacuum_control == "neural":
-        default_name = f"clear_obstruction_o1_neural_vacuum_{args.algorithm}"
+        default_name = (
+            f"clear_obstruction_o1_neural_vacuum_"
+            f"{reward_mode}_{args.algorithm}"
+        )
     output = args.output or Path(f"outputs/policies/{default_name}")
 
     env = Monitor(
@@ -72,6 +89,7 @@ def main() -> None:
             seed_start=int(seed_cfg.get("train_start", 0)),
             seed_count=int(seed_cfg.get("train_count", 1000)),
             vacuum_control=vacuum_control,
+            reward_mode=reward_mode,
         )
     )
     try:
@@ -120,6 +138,7 @@ def main() -> None:
         f"{output.with_suffix('.zip')}"
     )
     print(f"Vacuum control: {vacuum_control}")
+    print(f"Reward mode: {reward_mode}")
 
 
 if __name__ == "__main__":

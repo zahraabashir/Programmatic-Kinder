@@ -8,7 +8,11 @@ import gymnasium as gym
 import numpy as np
 
 from plastic_kinder.dsl.actions import make_action
-from plastic_kinder.dsl.predicates import target_at_goal
+from plastic_kinder.dsl.predicates import (
+    obstruction_clear,
+    target_at_goal,
+    vacuum_is_off,
+)
 from plastic_kinder.dsl.programs import (
     make_move_to_push_block,
     make_push_target_to_goal_block,
@@ -28,6 +32,7 @@ from plastic_kinder.envs.state_utils import (
 
 FEATURE_DIM = 17
 VACUUM_CONTROL_MODES = {"hybrid", "neural"}
+REWARD_MODES = {"local", "suffix_task"}
 
 
 def obstruction_contact_xy(
@@ -308,7 +313,7 @@ def load_clear_obstruction_controller(
 
 
 class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
-    """Train clearing from final task success, without a parking objective."""
+    """Train clearing with either local skill reward or suffix task reward."""
 
     metadata = {"render_modes": ["rgb_array"]}
 
@@ -319,6 +324,7 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
         seed_start: int,
         seed_count: int,
         vacuum_control: str = "hybrid",
+        reward_mode: str = "suffix_task",
         render_mode: str | None = None,
     ) -> None:
         super().__init__()
@@ -329,7 +335,10 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
         self.cfg = cfg
         if vacuum_control not in VACUUM_CONTROL_MODES:
             raise ValueError(f"Unknown vacuum control mode: {vacuum_control}")
+        if reward_mode not in REWARD_MODES:
+            raise ValueError(f"Unknown reward mode: {reward_mode}")
         self.vacuum_control = vacuum_control
+        self.reward_mode = reward_mode
         self.base_env = KinderEnv(cfg["env_id"], render_mode=render_mode)
         self.seed_start = seed_start
         self.seed_count = seed_count
@@ -384,6 +393,17 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
         self._episode_seed = seed_start
         self._vacuum_ever_on = False
 
+    def _local_success(self, state: Any) -> bool:
+        pred_cfg = self.cfg.get("predicates", {})
+        return (
+            obstruction_clear(
+                state,
+                margin=pred_cfg.get("corridor_margin", 0.10),
+                index=0,
+            )
+            and vacuum_is_off(state)
+        )
+
     def _features(self, state: Any) -> np.ndarray:
         if self.vacuum_control == "neural":
             phase = "drag" if self._vacuum_ever_on else "approach"
@@ -419,6 +439,7 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
         return self._features(state), {
             "seed": episode_seed,
             "vacuum_control": self.vacuum_control,
+            "reward_mode": self.reward_mode,
         }
 
     def _finish_episode(
@@ -440,7 +461,7 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
 
         move_trace = None
         push_trace = None
-        if not env_done:
+        if self.reward_mode == "suffix_task" and not env_done:
             self._obs, move_trace = self.move_block.run(
                 self.base_env,
                 self._obs,
@@ -452,14 +473,21 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
                 )
 
         state = self.base_env.devectorize(self._obs)
-        success = target_at_goal(
-            state,
-            eps=self.cfg.get("predicates", {}).get("target_goal_eps", 0.06),
-        )
+        if self.reward_mode == "local":
+            success = self._local_success(state)
+        else:
+            success = target_at_goal(
+                state,
+                eps=self.cfg.get("predicates", {}).get(
+                    "target_goal_eps",
+                    0.06,
+                ),
+            )
         reward = self.success_reward if success else 0.0
         info = {
             "seed": self._episode_seed,
             "success": success,
+            "reward_mode": self.reward_mode,
             "clear_decision_steps": self._steps,
             "vacuum_control": self.vacuum_control,
             "move_trace": (
@@ -594,10 +622,16 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
         result = self.base_env.step(env_action)
         self._obs = result.obs
         next_state = self.base_env.devectorize(self._obs)
-        success = target_at_goal(
-            next_state,
-            eps=self.cfg.get("predicates", {}).get("target_goal_eps", 0.06),
-        )
+        if self.reward_mode == "local":
+            success = self._local_success(next_state)
+        else:
+            success = target_at_goal(
+                next_state,
+                eps=self.cfg.get("predicates", {}).get(
+                    "target_goal_eps",
+                    0.06,
+                ),
+            )
         env_terminated = bool(result.terminated)
         env_truncated = bool(result.truncated)
         terminated = bool(success or env_terminated)
@@ -607,6 +641,7 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
             "seed": self._episode_seed,
             "success": success,
             "phase": self._phase,
+            "reward_mode": self.reward_mode,
             "vacuum_control": self.vacuum_control,
             "vacuum_ever_on": self._vacuum_ever_on,
         }

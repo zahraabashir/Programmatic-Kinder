@@ -56,6 +56,7 @@ training:
   clear_obstruction:
     total_timesteps: 500000
     vacuum_control: hybrid
+    reward_mode: suffix_task
     learning_rate: 0.0003
     hidden_sizes: [64, 64]
     gamma: 0.99
@@ -74,6 +75,7 @@ training:
 
   move_to_target_contact:
     total_timesteps: 100000
+    reward_mode: local
     observation_encoding: object
     max_obstructions: 4
     learning_rate: 0.0003

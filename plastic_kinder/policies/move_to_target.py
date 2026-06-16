@@ -8,9 +8,10 @@ import gymnasium as gym
 import numpy as np
 
 from plastic_kinder.dsl.actions import make_action
-from plastic_kinder.dsl.predicates import target_ready_to_push
+from plastic_kinder.dsl.predicates import target_at_goal, target_ready_to_push
 from plastic_kinder.dsl.programs import (
     make_clear_obstruction_blocks,
+    make_push_target_to_goal_block,
     obstruction_count_from_config,
 )
 from plastic_kinder.envs.kinder_env import KinderEnv
@@ -30,6 +31,7 @@ from plastic_kinder.envs.state_utils import (
 
 
 FEATURE_DIM = 13
+REWARD_MODES = {"local", "suffix_task"}
 
 
 def target_contact_xy(state: Any, suction_overlap: float) -> tuple[float, float]:
@@ -229,10 +231,14 @@ class MoveToTargetContactEnv(gym.Env[Any, np.ndarray]):
         seed_count: int,
         observation_encoding: str = "object",
         max_obstructions: int | None = None,
+        reward_mode: str = "local",
         render_mode: str | None = None,
     ) -> None:
         super().__init__()
+        if reward_mode not in REWARD_MODES:
+            raise ValueError(f"Unknown reward mode: {reward_mode}")
         self.cfg = cfg
+        self.reward_mode = reward_mode
         self.base_env = KinderEnv(cfg["env_id"], render_mode=render_mode)
         self.obstruction_count = obstruction_count_from_config(cfg)
         self.max_obstructions = (
@@ -247,6 +253,11 @@ class MoveToTargetContactEnv(gym.Env[Any, np.ndarray]):
             )
         self.observation_encoding = observation_encoding
         self.clear_blocks = make_clear_obstruction_blocks(cfg)
+        self.push_block = make_push_target_to_goal_block(
+            cfg,
+            obstruction_count=self.obstruction_count,
+            require_clear_precondition=False,
+        )
         self.seed_start = seed_start
         self.seed_count = seed_count
 
@@ -363,7 +374,45 @@ class MoveToTargetContactEnv(gym.Env[Any, np.ndarray]):
             "seed": episode_seed,
             "clear_steps": clear_steps,
             "obstruction_count": self.obstruction_count,
+            "reward_mode": self.reward_mode,
         }
+
+    def _finish_with_suffix(
+        self,
+        *,
+        local_success: bool,
+        truncated: bool = False,
+    ) -> tuple[Any, float, bool, bool, dict[str, Any]]:
+        assert self._obs is not None
+        push_trace = None
+        if local_success:
+            self._obs, push_trace = self.push_block.run(
+                self.base_env,
+                self._obs,
+            )
+
+        state = self.base_env.devectorize(self._obs)
+        success = target_at_goal(
+            state,
+            eps=self.cfg.get("predicates", {}).get("target_goal_eps", 0.06),
+        )
+        reward = self.success_reward if success else 0.0
+        info = {
+            "seed": self._episode_seed,
+            "success": success,
+            "local_success": local_success,
+            "reward_mode": self.reward_mode,
+            "push_trace": (
+                None
+                if push_trace is None
+                else {
+                    "status": push_trace.status,
+                    "success": push_trace.success,
+                    "steps": push_trace.steps,
+                }
+            ),
+        }
+        return self._features(state), reward, not truncated, truncated, info
 
     def step(
         self,
@@ -418,22 +467,40 @@ class MoveToTargetContactEnv(gym.Env[Any, np.ndarray]):
             contact_eps=self.contact_eps,
             suction_overlap=self.suction_overlap,
         )
-        reward = self.progress_reward_scale * progress - self.step_penalty
+        if self.reward_mode == "suffix_task" and success:
+            return self._finish_with_suffix(local_success=True)
+
         new_robot = np.asarray(robot_xy(next_state), dtype=np.float32)
         robot_motion = float(np.linalg.norm(new_robot - old_robot))
         commanded_motion = float(np.linalg.norm(normalized_action))
-        if commanded_motion > 0.2 and robot_motion < 1e-3:
-            reward -= self.stuck_penalty
-        if success:
-            reward += self.success_reward
+        if self.reward_mode == "local":
+            reward = self.progress_reward_scale * progress - self.step_penalty
+            if commanded_motion > 0.2 and robot_motion < 1e-3:
+                reward -= self.stuck_penalty
+            if success:
+                reward += self.success_reward
+        else:
+            reward = 0.0
 
         env_terminated = bool(result.terminated)
         env_truncated = bool(result.truncated)
         terminated = bool(success or env_terminated)
         truncated = bool(env_truncated or (not terminated and self._steps >= self.max_steps))
+        if (
+            self.reward_mode == "suffix_task"
+            and truncated
+            and not terminated
+        ):
+            return self._finish_with_suffix(
+                local_success=False,
+                truncated=True,
+            )
+
         info = {
             "seed": self._episode_seed,
             "success": success,
+            "local_success": success,
+            "reward_mode": self.reward_mode,
             "distance_to_contact": distance,
             "progress": progress,
             "robot_motion": robot_motion,

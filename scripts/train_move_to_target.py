@@ -8,7 +8,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from plastic_kinder.policies.move_to_target import MoveToTargetContactEnv
+from plastic_kinder.policies.move_to_target import (
+    MoveToTargetContactEnv,
+    REWARD_MODES,
+)
 from plastic_kinder.policies.obstacle_encoder import (
     PermutationInvariantObstacleExtractor,
 )
@@ -36,6 +39,15 @@ def main() -> None:
         default=None,
     )
     parser.add_argument("--max-obstructions", type=int, default=None)
+    parser.add_argument(
+        "--reward-mode",
+        choices=sorted(REWARD_MODES),
+        default=None,
+        help=(
+            "local rewards target_ready_to_push; suffix_task runs "
+            "PushTargetToGoal and rewards final task success"
+        ),
+    )
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
@@ -72,8 +84,12 @@ def main() -> None:
         if args.max_obstructions is not None
         else int(train_cfg.get("max_obstructions", 4))
     )
+    reward_mode = (
+        args.reward_mode
+        or str(train_cfg.get("reward_mode", "local"))
+    )
     output = args.output or Path(
-        f"outputs/policies/move_to_target_{args.algorithm}"
+        f"outputs/policies/move_to_target_{reward_mode}_{args.algorithm}"
     )
 
     env = Monitor(
@@ -83,6 +99,7 @@ def main() -> None:
             seed_count=int(seed_cfg.get("train_count", 1000)),
             observation_encoding=observation_encoding,
             max_obstructions=max_obstructions,
+            reward_mode=reward_mode,
         )
     )
     try:
@@ -152,6 +169,7 @@ def main() -> None:
         f"Observation encoding: {observation_encoding}; "
         f"max_obstructions: {max_obstructions}"
     )
+    print(f"Reward mode: {reward_mode}")
 
 
 if __name__ == "__main__":

@@ -53,6 +53,7 @@ skills:
 training:
   move_to_target_contact:
     total_timesteps: 100000
+    reward_mode: local
     observation_encoding: object
     max_obstructions: 4
     learning_rate: 0.0003
