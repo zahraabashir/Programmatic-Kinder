@@ -23,7 +23,6 @@ class PrimitiveSymbol:
 
     name: str
     make_block: BlockFactory
-    neural: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,10 +85,9 @@ class ProgramGrammar:
 def make_obstruction2d_grammar(
     cfg: dict[str, Any],
     *,
-    neural_move_controller: Any | None = None,
     max_program_length: int = 3,
 ) -> ProgramGrammar:
-    """Build the language; passing a neural controller extends its terminals."""
+    """Build the symbolic obstruction2d language."""
 
     obstruction_count = obstruction_count_from_config(cfg)
     clear_cfg = cfg.get("skills", {}).get("clear_obstruction", {})
@@ -152,20 +150,6 @@ def make_obstruction2d_grammar(
             ),
         ]
     )
-
-    if neural_move_controller is not None:
-        primitives.append(
-            PrimitiveSymbol(
-                name="MoveToPushNeural",
-                make_block=lambda: make_move_to_push_block(
-                    cfg,
-                    controller=neural_move_controller,
-                    name="MoveToPushNeural",
-                    obstruction_count=obstruction_count,
-                ),
-                neural=True,
-            )
-        )
 
     return ProgramGrammar(
         primitives=tuple(primitives),

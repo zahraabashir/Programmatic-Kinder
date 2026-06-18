@@ -88,7 +88,7 @@ def main() -> None:
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path("configs/obstruction2d_o1_general.yaml"),
+        default=Path("configs/obstruction2d_o1.yaml"),
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-steps", type=int, default=400)

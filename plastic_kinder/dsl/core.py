@@ -76,8 +76,8 @@ class ProgramTrace:
 class SkillBlock:
     """A temporally extended DSL leaf.
 
-    The leaf can be scripted or neural. The interpreter does not care; it only
-    requires a controller, a symbolic success predicate, and a max horizon.
+    The interpreter requires a controller, a symbolic success predicate, and a
+    max horizon.
     """
 
     name: str

@@ -210,7 +210,7 @@ def main() -> None:
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path("configs/obstruction2d_o1_general.yaml"),
+        default=Path("configs/obstruction2d_o1.yaml"),
     )
     parser.add_argument("--task", type=str, default=None)
     parser.add_argument("--model", type=str, default="gpt-5.4")

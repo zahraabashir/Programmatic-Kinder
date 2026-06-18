@@ -21,58 +21,44 @@ from plastic_kinder.dsl.programs import (
 from plastic_kinder.envs.kinder_env import KinderEnv
 from plastic_kinder.envs.state_utils import (
     obstruction_bounds,
-    obstruction_top_y,
-    robot_downward_tool_offset,
+    obstruction_center_xy,
     robot_vacuum,
     robot_xy,
+    target_block_bounds,
     target_block_center_xy,
+    target_surface_bounds,
     target_surface_center_xy,
 )
+from plastic_kinder.policies.rewards import TerminalRewardConfig
 
 
-FEATURE_DIM = 17
-VACUUM_CONTROL_MODES = {"hybrid", "neural"}
-REWARD_MODES = {"local", "suffix_task"}
+FEATURE_DIM = 23
+LEARNED_STOP_ACTION_DIM = 4
+PREDICATE_STOP_ACTION_DIM = 3
+TERMINATION_MODES = {"learned_stop", "predicate_stop"}
 
 
-def obstruction_contact_xy(
-    state: Any,
-    *,
-    suction_overlap: float,
-) -> tuple[float, float]:
-    left, right, _bottom, _top = obstruction_bounds(state)
-    contact_x = 0.5 * (left + right)
-    contact_y = (
-        obstruction_top_y(state)
-        + robot_downward_tool_offset(state)
-        - suction_overlap
-    )
-    return contact_x, contact_y
-
-
-def clear_obstruction_features(
-    state: Any,
-    *,
-    phase: str,
-    suction_overlap: float,
-) -> np.ndarray:
-    """O1 state with no encoded parking location or clearance heuristic."""
+def clear_obstruction_full_features(state: Any) -> np.ndarray:
+    """Flat O1 observation for replacing the entire clear-obstruction skill."""
     robot_x, robot_y = robot_xy(state)
-    contact_x, contact_y = obstruction_contact_xy(
-        state,
-        suction_overlap=suction_overlap,
-    )
-    obs_left, obs_right, obs_bottom, obs_top = obstruction_bounds(state)
     target_x, target_y = target_block_center_xy(state)
     goal_x, goal_y = target_surface_center_xy(state)
-    phase_features = (1.0, 0.0) if phase == "approach" else (0.0, 1.0)
+    obs_x, obs_y = obstruction_center_xy(state)
+    obs_left, obs_right, obs_bottom, obs_top = obstruction_bounds(state)
+    target_left, target_right, _target_bottom, _target_top = (
+        target_block_bounds(state)
+    )
+    goal_left, goal_right, _goal_bottom, _goal_top = target_surface_bounds(
+        state,
+    )
 
     return np.asarray(
         [
-            contact_x - robot_x,
-            contact_y - robot_y,
             robot_x,
             robot_y,
+            robot_vacuum(state),
+            obs_x - robot_x,
+            obs_y - robot_y,
             obs_left - robot_x,
             obs_right - robot_x,
             obs_bottom - robot_y,
@@ -81,183 +67,99 @@ def clear_obstruction_features(
             target_y - robot_y,
             goal_x - robot_x,
             goal_y - robot_y,
+            obs_x - target_x,
+            obs_y - target_y,
+            obs_x - goal_x,
+            obs_y - goal_y,
             goal_x - target_x,
             goal_y - target_y,
-            robot_vacuum(state),
-            *phase_features,
+            target_left - robot_x,
+            target_right - robot_x,
+            goal_left - robot_x,
+            goal_right - robot_x,
         ],
         dtype=np.float32,
     )
 
 
-def _unit_disk_action(action: np.ndarray) -> np.ndarray:
-    action = np.asarray(action, dtype=np.float32).reshape(2)
-    norm = float(np.linalg.norm(action))
+def _unit_disk_action(action_xy: np.ndarray) -> np.ndarray:
+    action_xy = np.asarray(action_xy, dtype=np.float32).reshape(2)
+    norm = float(np.linalg.norm(action_xy))
     if norm > 1.0:
-        action = action / norm
-    return action
+        action_xy = action_xy / norm
+    return action_xy
 
 
-def _bounded_delta(delta: np.ndarray, max_distance: float) -> np.ndarray:
-    distance = float(np.linalg.norm(delta))
-    if distance > max_distance:
-        return delta * (max_distance / distance)
-    return delta
+def clear_action_to_env_action(
+    action: np.ndarray,
+    *,
+    termination_mode: str,
+    speed: float,
+    vacuum_threshold: float,
+    stop_threshold: float,
+    darm: float,
+) -> tuple[np.ndarray, bool]:
+    if termination_mode not in TERMINATION_MODES:
+        raise ValueError(f"Unknown termination mode: {termination_mode}")
+    action_dim = (
+        LEARNED_STOP_ACTION_DIM
+        if termination_mode == "learned_stop"
+        else PREDICATE_STOP_ACTION_DIM
+    )
+    action = np.asarray(action, dtype=np.float32).reshape(action_dim)
+    stop = (
+        termination_mode == "learned_stop"
+        and float(action[3]) >= stop_threshold
+    )
+    if stop:
+        return make_action(0.0, 0.0, darm=darm, vacuum=0.0), True
+
+    dx, dy = speed * _unit_disk_action(action[:2])
+    vacuum = 1.0 if float(action[2]) >= vacuum_threshold else 0.0
+    return make_action(float(dx), float(dy), darm=darm, vacuum=vacuum), False
 
 
 @dataclass
-class ClearObstructionNeuralController:
-    """Learn clearing, optionally including vacuum activation and release."""
+class ClearObstructionFullNeuralController:
+    """Replace the whole clear-obstruction primitive with one learned policy."""
 
     model: Any
-    vacuum_control: str = "hybrid"
     speed: float = 0.03
-    contact_servo_radius: float = 0.08
-    align_eps: float = 0.02
-    contact_eps: float = 0.003
-    suction_overlap: float = 0.003
-    attach_steps: int = 5
-    release_steps: int = 5
-    stop_threshold: float = 0.5
+    termination_mode: str = "learned_stop"
     vacuum_threshold: float = 0.0
+    stop_threshold: float = 0.5
     darm: float = 0.0
     deterministic: bool = True
-    phase: str = field(default="approach", init=False)
-    phase_steps: int = field(default=0, init=False)
     finished: bool = field(default=False, init=False)
-    vacuum_ever_on: bool = field(default=False, init=False)
 
     def reset(self) -> None:
-        if self.vacuum_control not in VACUUM_CONTROL_MODES:
-            raise ValueError(
-                f"Unknown vacuum control mode: {self.vacuum_control}"
-            )
-        self.phase = "approach"
-        self.phase_steps = 0
         self.finished = False
-        self.vacuum_ever_on = False
 
-    def _predict(self, state: Any) -> np.ndarray:
-        phase = (
-            "drag"
-            if self.vacuum_control == "neural" and self.vacuum_ever_on
-            else self.phase
-        )
-        features = clear_obstruction_features(
-            state,
-            phase=phase,
-            suction_overlap=self.suction_overlap,
-        )
+    def act(self, obs: np.ndarray, state: Any) -> np.ndarray:
+        del obs
+        features = clear_obstruction_full_features(state)
         action, _model_state = self.model.predict(
             features,
             deterministic=self.deterministic,
         )
-        action_dim = 4 if self.vacuum_control == "neural" else 3
-        return np.asarray(action, dtype=np.float32).reshape(action_dim)
-
-    def _neural_vacuum_action(
-        self,
-        action: np.ndarray,
-        state: Any,
-    ) -> np.ndarray:
-        vacuum_on = float(action[2]) >= self.vacuum_threshold
-        stop_requested = float(action[3]) >= self.stop_threshold
-        if vacuum_on:
-            self.vacuum_ever_on = True
-
-        if stop_requested and self.vacuum_ever_on and not vacuum_on:
+        env_action, stop = clear_action_to_env_action(
+            action,
+            termination_mode=self.termination_mode,
+            speed=self.speed,
+            vacuum_threshold=self.vacuum_threshold,
+            stop_threshold=self.stop_threshold,
+            darm=self.darm,
+        )
+        if stop:
             self.finished = True
-            return make_action(0.0, 0.0, darm=self.darm, vacuum=0.0)
-
-        robot = np.asarray(robot_xy(state), dtype=np.float32)
-        contact = np.asarray(
-            obstruction_contact_xy(
-                state,
-                suction_overlap=self.suction_overlap,
-            ),
-            dtype=np.float32,
-        )
-        delta = contact - robot
-        if float(np.linalg.norm(delta)) <= self.contact_servo_radius:
-            dx, dy = _bounded_delta(delta, self.speed)
-        else:
-            dx, dy = self.speed * _unit_disk_action(action[:2])
-        return make_action(
-            float(dx),
-            float(dy),
-            darm=self.darm,
-            vacuum=float(vacuum_on),
-        )
-
-    def act(self, obs: np.ndarray, state: Any) -> np.ndarray:
-        del obs
-        if self.vacuum_control == "neural":
-            return self._neural_vacuum_action(self._predict(state), state)
-
-        if self.phase == "release":
-            self.phase_steps += 1
-            if self.phase_steps >= self.release_steps:
-                self.finished = True
-            return make_action(0.0, 0.0, darm=self.darm, vacuum=0.0)
-
-        if self.phase == "attach":
-            self.phase_steps += 1
-            if self.phase_steps >= self.attach_steps:
-                self.phase = "drag"
-                self.phase_steps = 0
-            return make_action(0.0, 0.0, darm=self.darm, vacuum=1.0)
-
-        action = self._predict(state)
-        if self.phase == "drag" and float(action[2]) >= self.stop_threshold:
-            self.phase = "release"
-            self.phase_steps = 1
-            if self.release_steps <= 1:
-                self.finished = True
-            return make_action(0.0, 0.0, darm=self.darm, vacuum=0.0)
-
-        robot = np.asarray(robot_xy(state), dtype=np.float32)
-        if self.phase == "approach":
-            contact = np.asarray(
-                obstruction_contact_xy(
-                    state,
-                    suction_overlap=self.suction_overlap,
-                ),
-                dtype=np.float32,
-            )
-            delta = contact - robot
-            at_contact = (
-                abs(float(delta[0])) <= self.align_eps
-                and abs(float(delta[1])) <= self.contact_eps
-            )
-            if at_contact:
-                self.phase = "attach"
-                self.phase_steps = 1
-                return make_action(0.0, 0.0, darm=self.darm, vacuum=1.0)
-            if float(np.linalg.norm(delta)) <= self.contact_servo_radius:
-                dx, dy = _bounded_delta(delta, self.speed)
-                return make_action(
-                    float(dx),
-                    float(dy),
-                    darm=self.darm,
-                    vacuum=0.0,
-                )
-
-        dx, dy = self.speed * _unit_disk_action(action[:2])
-        vacuum = 1.0 if self.phase == "drag" else 0.0
-        return make_action(
-            float(dx),
-            float(dy),
-            darm=self.darm,
-            vacuum=vacuum,
-        )
+        return env_action
 
 
-def load_clear_obstruction_controller(
+def load_clear_obstruction_full_controller(
     policy_path: str | Path,
     cfg: dict[str, Any],
     algorithm: str = "sac",
-    vacuum_control: str | None = None,
-) -> ClearObstructionNeuralController:
+) -> ClearObstructionFullNeuralController:
     try:
         from stable_baselines3 import PPO, SAC
     except ImportError as exc:
@@ -272,48 +174,39 @@ def load_clear_obstruction_controller(
     except KeyError as exc:
         raise ValueError(f"Unknown RL algorithm: {algorithm}") from exc
 
-    clear_cfg = cfg.get("skills", {}).get("clear_obstruction", {})
     model = algorithm_class.load(str(policy_path))
+    if model.observation_space.shape != (FEATURE_DIM,):
+        raise ValueError(
+            "ClearObstructionFull policy must use observation shape "
+            f"{(FEATURE_DIM,)}, got {model.observation_space.shape}"
+        )
     action_shape = model.action_space.shape
-    if action_shape == (3,):
-        inferred_vacuum_control = "hybrid"
-    elif action_shape == (4,):
-        inferred_vacuum_control = "neural"
+    if action_shape == (LEARNED_STOP_ACTION_DIM,):
+        termination_mode = "learned_stop"
+    elif action_shape == (PREDICATE_STOP_ACTION_DIM,):
+        termination_mode = "predicate_stop"
     else:
         raise ValueError(
-            "ClearObstruction policy must have a 3D hybrid action or a "
-            f"4D neural-vacuum action, got {action_shape}"
+            "ClearObstructionFull policy must use action shape "
+            f"{(LEARNED_STOP_ACTION_DIM,)} or "
+            f"{(PREDICATE_STOP_ACTION_DIM,)}, got {action_shape}"
         )
-    if (
-        vacuum_control is not None
-        and vacuum_control != inferred_vacuum_control
-    ):
-        raise ValueError(
-            f"Policy action space implies vacuum_control="
-            f"{inferred_vacuum_control!r}, but {vacuum_control!r} was requested"
-        )
-    return ClearObstructionNeuralController(
+
+    clear_cfg = cfg.get("skills", {}).get("clear_obstruction", {})
+    return ClearObstructionFullNeuralController(
         model=model,
-        vacuum_control=inferred_vacuum_control,
         speed=float(clear_cfg.get("speed", 0.03)),
-        contact_servo_radius=float(
-            clear_cfg.get("neural_contact_servo_radius", 0.08)
-        ),
-        align_eps=float(clear_cfg.get("align_eps", 0.02)),
-        contact_eps=float(clear_cfg.get("contact_eps", 0.003)),
-        suction_overlap=float(clear_cfg.get("suction_overlap", 0.003)),
-        attach_steps=int(clear_cfg.get("attach_steps", 5)),
-        release_steps=int(clear_cfg.get("release_steps", 5)),
-        stop_threshold=float(clear_cfg.get("neural_stop_threshold", 0.5)),
+        termination_mode=termination_mode,
         vacuum_threshold=float(
             clear_cfg.get("neural_vacuum_threshold", 0.0)
         ),
+        stop_threshold=float(clear_cfg.get("neural_stop_threshold", 0.5)),
         darm=float(clear_cfg.get("darm", 0.0)),
     )
 
 
-class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
-    """Train clearing with either local skill reward or suffix task reward."""
+class ClearObstructionFullEnv(gym.Env[np.ndarray, np.ndarray]):
+    """Train a full neural replacement for ClearObstructionScripted."""
 
     metadata = {"render_modes": ["rgb_array"]}
 
@@ -323,46 +216,46 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
         *,
         seed_start: int,
         seed_count: int,
-        vacuum_control: str = "hybrid",
-        reward_mode: str = "suffix_task",
         render_mode: str | None = None,
     ) -> None:
         super().__init__()
         if obstruction_count_from_config(cfg) != 1:
             raise ValueError(
-                "ClearObstructionEnv currently supports exactly one obstruction"
+                "ClearObstructionFullEnv currently supports exactly O1"
             )
         self.cfg = cfg
-        if vacuum_control not in VACUUM_CONTROL_MODES:
-            raise ValueError(f"Unknown vacuum control mode: {vacuum_control}")
-        if reward_mode not in REWARD_MODES:
-            raise ValueError(f"Unknown reward mode: {reward_mode}")
-        self.vacuum_control = vacuum_control
-        self.reward_mode = reward_mode
         self.base_env = KinderEnv(cfg["env_id"], render_mode=render_mode)
         self.seed_start = seed_start
         self.seed_count = seed_count
 
         clear_cfg = cfg.get("skills", {}).get("clear_obstruction", {})
-        train_cfg = cfg.get("training", {}).get("clear_obstruction", {})
+        train_cfg = (
+            cfg.get("training", {})
+            .get("clear_obstruction_full", {})
+        )
         self.speed = float(clear_cfg.get("speed", 0.03))
-        self.contact_servo_radius = float(
-            clear_cfg.get("neural_contact_servo_radius", 0.08)
+        self.termination_mode = str(
+            train_cfg.get("termination_mode", "learned_stop")
         )
-        self.align_eps = float(clear_cfg.get("align_eps", 0.02))
-        self.contact_eps = float(clear_cfg.get("contact_eps", 0.003))
-        self.suction_overlap = float(clear_cfg.get("suction_overlap", 0.003))
-        self.attach_steps = int(clear_cfg.get("attach_steps", 5))
-        self.release_steps = int(clear_cfg.get("release_steps", 5))
-        self.stop_threshold = float(
-            clear_cfg.get("neural_stop_threshold", 0.5)
-        )
+        if self.termination_mode not in TERMINATION_MODES:
+            raise ValueError(
+                f"Unknown termination mode: {self.termination_mode}"
+            )
         self.vacuum_threshold = float(
             clear_cfg.get("neural_vacuum_threshold", 0.0)
         )
+        self.stop_threshold = float(
+            clear_cfg.get("neural_stop_threshold", 0.5)
+        )
         self.darm = float(clear_cfg.get("darm", 0.0))
         self.max_steps = int(clear_cfg.get("max_steps", 150))
-        self.success_reward = float(train_cfg.get("success_reward", 1.0))
+        self.reward_config = TerminalRewardConfig.from_mapping(train_cfg)
+        self.require_suffix_failure = bool(
+            train_cfg.get("require_suffix_failure", True)
+        )
+        self.max_reset_attempts = int(
+            train_cfg.get("max_reset_attempts", 100)
+        )
 
         self.move_block = make_move_to_push_block(
             cfg,
@@ -374,6 +267,7 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
             obstruction_count=1,
             require_clear_precondition=False,
         )
+
         self.observation_space = gym.spaces.Box(
             low=-np.inf,
             high=np.inf,
@@ -383,37 +277,34 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
         self.action_space = gym.spaces.Box(
             low=-1.0,
             high=1.0,
-            shape=(4 if self.vacuum_control == "neural" else 3,),
+            shape=(
+                LEARNED_STOP_ACTION_DIM
+                if self.termination_mode == "learned_stop"
+                else PREDICATE_STOP_ACTION_DIM,
+            ),
             dtype=np.float32,
         )
         self._obs: np.ndarray | None = None
-        self._phase = "approach"
-        self._phase_steps = 0
         self._steps = 0
         self._episode_seed = seed_start
-        self._vacuum_ever_on = False
 
-    def _local_success(self, state: Any) -> bool:
-        pred_cfg = self.cfg.get("predicates", {})
-        return (
-            obstruction_clear(
-                state,
-                margin=pred_cfg.get("corridor_margin", 0.10),
-                index=0,
+    def _suffix_succeeds(self, obs: np.ndarray) -> bool:
+        suffix_obs, move_trace = self.move_block.run(self.base_env, obs)
+        if move_trace.success:
+            suffix_obs, _push_trace = self.push_block.run(
+                self.base_env,
+                suffix_obs,
             )
-            and vacuum_is_off(state)
+        state = self.base_env.devectorize(suffix_obs)
+        return target_at_goal(
+            state,
+            eps=self.cfg.get("predicates", {}).get("target_goal_eps", 0.06),
         )
 
-    def _features(self, state: Any) -> np.ndarray:
-        if self.vacuum_control == "neural":
-            phase = "drag" if self._vacuum_ever_on else "approach"
-        else:
-            phase = "drag" if self._phase == "drag" else "approach"
-        return clear_obstruction_features(
-            state,
-            phase=phase,
-            suction_overlap=self.suction_overlap,
-        )
+    def _features(self) -> np.ndarray:
+        assert self._obs is not None
+        state = self.base_env.devectorize(self._obs)
+        return clear_obstruction_full_features(state)
 
     def reset(
         self,
@@ -423,45 +314,68 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
     ) -> tuple[np.ndarray, dict[str, Any]]:
         super().reset(seed=seed)
         del options
-        episode_seed = int(
-            self.np_random.integers(
-                self.seed_start,
-                self.seed_start + self.seed_count,
+        for _attempt in range(self.max_reset_attempts):
+            episode_seed = int(
+                self.np_random.integers(
+                    self.seed_start,
+                    self.seed_start + self.seed_count,
+                )
             )
-        )
-        self._obs, _info = self.base_env.reset(seed=episode_seed)
-        self._phase = "approach"
-        self._phase_steps = 0
+            candidate_obs, _info = self.base_env.reset(seed=episode_seed)
+            if not self.require_suffix_failure:
+                break
+            if not self._suffix_succeeds(candidate_obs):
+                candidate_obs, _info = self.base_env.reset(seed=episode_seed)
+                break
+        else:
+            raise RuntimeError(
+                "Could not sample an initial state where the scripted suffix "
+                "fails without ClearObstruction"
+            )
+
+        self._obs = candidate_obs
         self._steps = 0
         self._episode_seed = episode_seed
-        self._vacuum_ever_on = False
-        state = self.base_env.devectorize(self._obs)
-        return self._features(state), {
+        return self._features(), {
             "seed": episode_seed,
-            "vacuum_control": self.vacuum_control,
-            "reward_mode": self.reward_mode,
+            "require_suffix_failure": self.require_suffix_failure,
         }
+
+    def _release_once(self) -> bool:
+        assert self._obs is not None
+        result = self.base_env.step(
+            make_action(0.0, 0.0, darm=self.darm, vacuum=0.0)
+        )
+        self._obs = result.obs
+        return bool(result.terminated or result.truncated)
+
+    def _local_success(self) -> bool:
+        assert self._obs is not None
+        state = self.base_env.devectorize(self._obs)
+        return (
+            obstruction_clear(
+                state,
+                margin=self.cfg.get("predicates", {}).get(
+                    "corridor_margin",
+                    0.10,
+                ),
+                index=0,
+            )
+            and vacuum_is_off(state)
+        )
 
     def _finish_episode(
         self,
         *,
-        release_vacuum: bool,
+        truncated: bool = False,
+        stopped: bool = False,
     ) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         assert self._obs is not None
-        env_done = False
-        if release_vacuum:
-            for _ in range(self.release_steps):
-                result = self.base_env.step(
-                    make_action(0.0, 0.0, darm=self.darm, vacuum=0.0)
-                )
-                self._obs = result.obs
-                if result.terminated or result.truncated:
-                    env_done = True
-                    break
-
+        env_done = self._release_once()
+        local_success = self._local_success()
         move_trace = None
         push_trace = None
-        if self.reward_mode == "suffix_task" and not env_done:
+        if not env_done:
             self._obs, move_trace = self.move_block.run(
                 self.base_env,
                 self._obs,
@@ -473,23 +387,21 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
                 )
 
         state = self.base_env.devectorize(self._obs)
-        if self.reward_mode == "local":
-            success = self._local_success(state)
-        else:
-            success = target_at_goal(
-                state,
-                eps=self.cfg.get("predicates", {}).get(
-                    "target_goal_eps",
-                    0.06,
-                ),
-            )
-        reward = self.success_reward if success else 0.0
+        task_success = target_at_goal(
+            state,
+            eps=self.cfg.get("predicates", {}).get("target_goal_eps", 0.06),
+        )
+        reward_result = self.reward_config.evaluate(
+            local_success=local_success,
+            task_success=task_success,
+        )
         info = {
             "seed": self._episode_seed,
-            "success": success,
-            "reward_mode": self.reward_mode,
-            "clear_decision_steps": self._steps,
-            "vacuum_control": self.vacuum_control,
+            "success": task_success,
+            "stopped": stopped,
+            "clear_steps": self._steps,
+            "reward_mode": self.reward_config.mode,
+            **reward_result.info(),
             "move_trace": (
                 None
                 if move_trace is None
@@ -509,7 +421,17 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
                 }
             ),
         }
-        return self._features(state), reward, True, False, info
+        terminated = True
+        if truncated:
+            terminated = bool(task_success)
+            truncated = not task_success
+        return (
+            self._features(),
+            reward_result.total,
+            terminated,
+            truncated,
+            info,
+        )
 
     def step(
         self,
@@ -517,135 +439,43 @@ class ClearObstructionEnv(gym.Env[np.ndarray, np.ndarray]):
     ) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         if self._obs is None:
             raise RuntimeError("reset() must be called before step()")
-        action = np.asarray(action, dtype=np.float32).reshape(
-            self.action_space.shape
+        env_action, stop = clear_action_to_env_action(
+            action,
+            termination_mode=self.termination_mode,
+            speed=self.speed,
+            vacuum_threshold=self.vacuum_threshold,
+            stop_threshold=self.stop_threshold,
+            darm=self.darm,
         )
-        self._steps += 1
-
-        if self.vacuum_control == "neural":
-            vacuum_on = float(action[2]) >= self.vacuum_threshold
-            stop_requested = float(action[3]) >= self.stop_threshold
-            if vacuum_on:
-                self._vacuum_ever_on = True
-            if (
-                stop_requested
-                and self._vacuum_ever_on
-                and not vacuum_on
-            ):
-                result = self.base_env.step(
-                    make_action(0.0, 0.0, darm=self.darm, vacuum=0.0)
-                )
-                self._obs = result.obs
-                return self._finish_episode(release_vacuum=False)
-        elif self._phase == "drag" and float(action[2]) >= self.stop_threshold:
-            return self._finish_episode(release_vacuum=True)
-
-        state = self.base_env.devectorize(self._obs)
-        robot = np.asarray(robot_xy(state), dtype=np.float32)
-        if self.vacuum_control == "neural":
-            contact = np.asarray(
-                obstruction_contact_xy(
-                    state,
-                    suction_overlap=self.suction_overlap,
-                ),
-                dtype=np.float32,
-            )
-            delta = contact - robot
-            if float(np.linalg.norm(delta)) <= self.contact_servo_radius:
-                dx, dy = _bounded_delta(delta, self.speed)
-            else:
-                dx, dy = self.speed * _unit_disk_action(action[:2])
-            env_action = make_action(
-                float(dx),
-                float(dy),
-                darm=self.darm,
-                vacuum=float(vacuum_on),
-            )
-        elif self._phase == "approach":
-            contact = np.asarray(
-                obstruction_contact_xy(
-                    state,
-                    suction_overlap=self.suction_overlap,
-                ),
-                dtype=np.float32,
-            )
-            delta = contact - robot
-            at_contact = (
-                abs(float(delta[0])) <= self.align_eps
-                and abs(float(delta[1])) <= self.contact_eps
-            )
-            if at_contact:
-                self._phase = "attach"
-                self._phase_steps = 1
-                env_action = make_action(
-                    0.0,
-                    0.0,
-                    darm=self.darm,
-                    vacuum=1.0,
-                )
-            elif float(np.linalg.norm(delta)) <= self.contact_servo_radius:
-                dx, dy = _bounded_delta(delta, self.speed)
-                env_action = make_action(
-                    float(dx),
-                    float(dy),
-                    darm=self.darm,
-                    vacuum=0.0,
-                )
-            else:
-                dx, dy = self.speed * _unit_disk_action(action[:2])
-                env_action = make_action(
-                    float(dx),
-                    float(dy),
-                    darm=self.darm,
-                    vacuum=0.0,
-                )
-        elif self._phase == "attach":
-            self._phase_steps += 1
-            if self._phase_steps >= self.attach_steps:
-                self._phase = "drag"
-                self._phase_steps = 0
-            env_action = make_action(
-                0.0,
-                0.0,
-                darm=self.darm,
-                vacuum=1.0,
-            )
-        else:
-            dx, dy = self.speed * _unit_disk_action(action[:2])
-            env_action = make_action(
-                float(dx),
-                float(dy),
-                darm=self.darm,
-                vacuum=1.0,
-            )
-
         result = self.base_env.step(env_action)
         self._obs = result.obs
-        next_state = self.base_env.devectorize(self._obs)
-        if self.reward_mode == "local":
-            success = self._local_success(next_state)
-        else:
-            success = target_at_goal(
-                next_state,
-                eps=self.cfg.get("predicates", {}).get(
-                    "target_goal_eps",
-                    0.06,
-                ),
-            )
-        env_terminated = bool(result.terminated)
-        env_truncated = bool(result.truncated)
-        terminated = bool(success or env_terminated)
-        truncated = bool(env_truncated or (not terminated and self._steps >= self.max_steps))
-        reward = self.success_reward if success else 0.0
-        info = {
+        self._steps += 1
+
+        if result.terminated or result.truncated:
+            return self._features(), 0.0, bool(result.terminated), bool(
+                result.truncated,
+            ), {
+                "seed": self._episode_seed,
+                "success": False,
+                "stopped": stop,
+                "clear_steps": self._steps,
+            }
+        if stop:
+            return self._finish_episode(stopped=True)
+        if (
+            self.termination_mode == "predicate_stop"
+            and self._local_success()
+        ):
+            return self._finish_episode(stopped=False)
+        if self._steps >= self.max_steps:
+            return self._finish_episode(truncated=True)
+
+        return self._features(), 0.0, False, False, {
             "seed": self._episode_seed,
-            "success": success,
-            "phase": self._phase,
-            "reward_mode": self.reward_mode,
-            "vacuum_control": self.vacuum_control,
-            "vacuum_ever_on": self._vacuum_ever_on,
+            "success": False,
+            "stopped": False,
+            "clear_steps": self._steps,
         }
-        return self._features(next_state), reward, terminated, truncated, info
 
     def render(self) -> np.ndarray:
         return self.base_env.render()

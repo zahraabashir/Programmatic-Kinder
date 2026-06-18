@@ -1,9 +1,102 @@
-env_id: "kinder/Obstruction2D-o1-v0"
+env_id: kinder/Obstruction2D-o1-v0
 
-eval:
-  num_episodes: 20
-  max_steps: 200
-  seed: 0
+task:
+  num_obstructions: 1
+
+seeds:
+  train_start: 0
+  train_count: 1000
+  val_start: 10000
+  val_count: 200
+  test_start: 20000
+  test_count: 500
 
 search:
   max_program_length: 3
+
+predicates:
+  target_goal_eps: 0.06
+  corridor_margin: 0.2
+
+skills:
+  clear_obstruction:
+    max_steps: 150
+    speed: 0.03
+    neural_vacuum_threshold: 0.0
+    neural_stop_threshold: 0.5
+    align_eps: 0.02
+    contact_eps: 0.003
+    suction_overlap: 0.003
+    approach_clearance: 0.15
+    parking_x: 1.30
+    parking_y: 0.60
+    parking_eps: 0.05
+    attach_steps: 5
+    release_steps: 5
+    darm: 0.0
+
+  move_to_push_pose:
+    max_steps: 80
+    speed: 0.04
+    neural_vacuum_threshold: 0.0
+    neural_stop_threshold: 0.5
+    align_eps: 0.02
+    contact_eps: 0.003
+    suction_overlap: 0.003
+    approach_clearance: 0.15
+    attach_steps: 5
+    darm: 0.0
+
+  push_target_to_goal:
+    max_steps: 150
+    speed: 0.035
+    vacuum: 1.0
+
+training:
+  clear_obstruction_full:
+    total_timesteps: 500000
+    checkpoint_freq: 5000
+    require_suffix_failure: true
+    max_reset_attempts: 100
+    termination_mode: predicate_stop
+    reward_mode: local_plus_task
+    local_success_reward: 0.25
+    task_success_reward: 1.0
+    learning_rate: 0.0003
+    hidden_sizes: [64, 64]
+    gamma: 0.99
+    ppo:
+      n_steps: 512
+      batch_size: 64
+    sac:
+      buffer_size: 200000
+      learning_starts: 1000
+      batch_size: 256
+      tau: 0.005
+      train_freq: 1
+      gradient_steps: 1
+      ent_coef: auto
+
+  move_to_push_full:
+    total_timesteps: 500000
+    checkpoint_freq: 5000
+    require_suffix_failure: true
+    max_reset_attempts: 100
+    termination_mode: predicate_stop
+    reward_mode: local_plus_task
+    local_success_reward: 0.25
+    task_success_reward: 1.0
+    learning_rate: 0.0003
+    hidden_sizes: [64, 64]
+    gamma: 0.99
+    ppo:
+      n_steps: 512
+      batch_size: 64
+    sac:
+      buffer_size: 200000
+      learning_starts: 1000
+      batch_size: 256
+      tau: 0.005
+      train_freq: 1
+      gradient_steps: 1
+      ent_coef: auto

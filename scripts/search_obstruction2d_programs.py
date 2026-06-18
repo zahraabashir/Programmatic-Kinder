@@ -37,7 +37,7 @@ def main() -> None:
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path("configs/obstruction2d.yaml"),
+        default=Path("configs/obstruction2d_o1.yaml"),
     )
     parser.add_argument(
         "--split",
@@ -46,16 +46,6 @@ def main() -> None:
     )
     parser.add_argument("--num-episodes", type=int, default=200)
     parser.add_argument("--max-program-length", type=int, default=None)
-    parser.add_argument(
-        "--neural-move-policy",
-        type=Path,
-        help="If provided, add MoveToPushNeural to the language.",
-    )
-    parser.add_argument(
-        "--policy-algorithm",
-        choices=["ppo", "sac"],
-        default="sac",
-    )
     parser.add_argument(
         "--output",
         type=Path,
@@ -73,29 +63,15 @@ def main() -> None:
     )
     seeds = make_seeds(cfg, args.split, args.num_episodes)
 
-    neural_controller = None
-    if args.neural_move_policy is not None:
-        from plastic_kinder.policies.move_to_target import (
-            load_move_to_target_controller,
-        )
-
-        neural_controller = load_move_to_target_controller(
-            args.neural_move_policy,
-            cfg,
-            algorithm=args.policy_algorithm,
-        )
-
     grammar = make_obstruction2d_grammar(
         cfg,
-        neural_move_controller=neural_controller,
         max_program_length=max_program_length,
     )
     programs = list(grammar.enumerate_programs())
 
     print("Language primitives:")
     for primitive in grammar.primitives:
-        kind = "neural" if primitive.neural else "scripted"
-        print(f"  {primitive.name} ({kind})")
+        print(f"  {primitive.name}")
     print(
         f"Enumerated {grammar.program_count()} programs "
         f"with maximum length {max_program_length}."
@@ -131,10 +107,6 @@ def main() -> None:
                 {
                     "program": program.name,
                     "length": len(program.blocks),
-                    "neural_primitive_count": sum(
-                        block.name.endswith("Neural")
-                        for block in program.blocks
-                    ),
                     "successes": successes,
                     "num_episodes": len(episodes),
                     "success_rate": successes / max(len(episodes), 1),
@@ -148,12 +120,11 @@ def main() -> None:
     finally:
         env.close()
 
-    # Task completion is the objective. Length and neural count only break ties.
+    # Task completion is the objective. Length only breaks ties.
     results.sort(
         key=lambda result: (
             -result["success_rate"],
             result["length"],
-            result["neural_primitive_count"],
             result["program"],
         )
     )
@@ -175,16 +146,6 @@ def main() -> None:
         "language_primitives": [
             primitive.name for primitive in grammar.primitives
         ],
-        "neural_move_policy": (
-            str(args.neural_move_policy)
-            if args.neural_move_policy is not None
-            else None
-        ),
-        "policy_algorithm": (
-            args.policy_algorithm
-            if args.neural_move_policy is not None
-            else None
-        ),
         "objective": "success_rate",
         "winner": results[0]["program"] if results else None,
         "results": results,
